@@ -1,16 +1,26 @@
 """NKI address-rotation policy for the kernels trnblas launches (#143).
 
-By default (``AddressRotation.AUTO``) NKI's allocator opts every memory
-location with a fixed address out of the backend's address rotation, so a
-tile kernel's per-k-step load buffers are reused in place and the DMA of
-step k+1 waits for the matmul of step k. ``ENABLE`` keeps rotation on for
-every memloc. On the window-9 Trn2 box (SDK 2.33.1, nki 0.7.0) that made the
-fp32 GEMM tile kernels 3.03-4.28x faster with bitwise-equal outputs and no
-kernel change.
+By default (``AddressRotation.AUTO``) NKI opts every memory location with a
+fixed address out of the backend's address rotation, so a tile kernel's
+per-k-step load buffers are reused in place and the DMA of step k+1 waits for
+the matmul of step k. ``ENABLE`` keeps rotation on for every memloc. On the
+window-9 Trn2 box (SDK 2.33.1, nki 0.7.0) that made the fp32 GEMM tile
+kernels 3.03-4.28x faster with bitwise-equal outputs and no kernel change,
+measured on standalone ``CompileOptions`` NEFF builds.
+
+Fixed addresses come from NKI's linear-scan allocator. On the TorchNeuron
+path NKI compiles a kernel with neuronx-cc allocation and scheduling instead
+(``CompileKernel`` applies ``disable_backend_optimizations()`` unless
+``NKI_COMPILE_MODE`` selects a mode), so no memloc has a fixed address,
+``AUTO`` already leaves rotation on, and ``ENABLE`` emits the same BIR: there
+the policy changes nothing. It changes the kernel under
+``NKI_COMPILE_MODE=enable-alloc=linear`` (``scripts/probe_rotation.py``
+measures both).
 
 The policy is applied to the ``@nki.jit`` kernel object at launch time with
 ``Kernel.with_address_rotation`` (nki >= 0.7). NKI keys its compile cache on
-the policy, so switching it compiles a new NEFF instead of reusing the old one.
+the policy and its BIR, so a policy that changes the kernel compiles a new
+NEFF instead of reusing the old one.
 
 Policies (case-insensitive):
 

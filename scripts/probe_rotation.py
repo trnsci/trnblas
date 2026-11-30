@@ -3,11 +3,19 @@
 ENABLE, per kernel and shape, on a Trainium device (#143).
 
 For each case the probe builds device-resident operands, launches the kernel
-once per policy (compile, then a bitwise check of the outputs), then times
-warm calls with the policies interleaved, and appends one JSON line per
-launch to ``--out``. The policy goes through `trnblas.nki.rotation`, so the
-probe exercises the same launch path as the library (the cached eager handle
-by default, the ``trnblas::`` custom op with ``--route op``).
+once per arm (compile, then a bitwise check of the outputs), then times warm
+calls with the arms interleaved, and appends one JSON line per launch to
+``--out``. The policy goes through `trnblas.nki.rotation`, so the probe
+exercises the same launch path as the library (the cached eager handle by
+default, the ``trnblas::`` custom op with ``--route op``).
+
+Arms (``ARM_SPECS``): ``auto`` (the shipped launch), ``enable``, and the two
+policies under NKI's linear-scan allocator, ``linear`` / ``linear_enable``
+(``NKI_COMPILE_MODE=enable-alloc=linear``). On the TorchNeuron path NKI
+compiles with neuronx-cc allocation unless NKI_COMPILE_MODE is set, so no
+memloc has a fixed address and ``enable`` should give the same BIR (and NEFF)
+as ``auto``; the window-9 3-4x was measured on standalone `CompileOptions`
+builds, whose default is the linear-scan allocator.
 
     probe_rotation.py list                                # cases and groups
     probe_rotation.py run --cases gemm,lnc --out r.jsonl  # resumable; exit 3 = more to do
@@ -20,7 +28,8 @@ warm median / min over ``--repeats`` single calls with a device synchronize
 each (ms), the steady-state time of back-to-back calls with one synchronize
 (``pipe_ms``), a SHA-256 prefix of the output bytes (first and last call),
 and the NKI BIR cache hash (it differs between the policies when the policy
-reached the compiler). ``speedup`` = AUTO median / ENABLE median.
+reached the compiler). ``speedup`` = AUTO median / ENABLE median; the other
+arms against AUTO are under ``vs_auto``.
 
 `run` skips cases already finished in ``--out`` (same LNC and tag), stops
 starting cases ``--deadline`` seconds after it began and exits 3 so the
@@ -57,7 +66,7 @@ from trnblas import fp64
 from trnblas.nki import dispatch as D
 from trnblas.nki import rotation
 
-ARMS = ("auto", "enable")
+ARMS = ("auto", "enable", "linear", "linear_enable")  # see ARM_SPECS
 DEV = "neuron"
 SELFTEST = False
 REPO = Path(__file__).resolve().parents[1]
@@ -151,7 +160,7 @@ def _gemm_tile_case(tile, sname, shape):
         return [Launch(op, "d", k, op, [_dev(a), _dev(b)])], None
 
     t = "_".join(map(str, tile))
-    return Case(f"gemm_{t}@{sname}", "gemm", 120 if sname in ("sq4096", "df2") else 60, build)
+    return Case(f"gemm_{t}@{sname}", "gemm", 180 if sname in ("sq4096", "df2") else 90, build)
 
 
 def _gemm_plain_case(which, sname, shape):
@@ -172,7 +181,7 @@ def _gemm_plain_case(which, sname, shape):
         return [Launch(which, "d", k, which, args)], None
 
     grp = "gemm" if which == "gemm_ragged" else "lnc"
-    return Case(f"{which}@{sname}", grp, 120 if sname in ("sq4096", "df2") else 60, build)
+    return Case(f"{which}@{sname}", grp, 180 if sname in ("sq4096", "df2") else 90, build)
 
 
 def _syrk_case(M, K):
@@ -181,7 +190,7 @@ def _syrk_case(M, K):
         k = "syrk" if SELFTEST else D._syrk_kernel
         return [Launch("syrk", "d", k, "syrk", [_dev(A)])], None
 
-    return Case(f"syrk@{M}x{K}", "syrk", 90, build, lnc1=True)
+    return Case(f"syrk@{M}x{K}", "syrk", 120, build, lnc1=True)
 
 
 def _mp2_inputs(nocc, nvir, naux):
@@ -213,7 +222,7 @@ def _pair_sym_case(nocc, nvir, naux):
     return Case(
         f"pair_energy_sym@{nocc}x{nvir}x{naux}",
         "energy",
-        240,
+        360,
         build,
         note="launch = row i=0; e2e = all rows",
         lnc1=True,
@@ -234,7 +243,7 @@ def _fused_case(nvir, naux):
         k = "fused_gemm_energy" if SELFTEST else D._fused_gemm_energy_kernel
         return [Launch("fused_gemm_energy", "d", k, "fused_gemm_energy", args)], None
 
-    return Case(f"fused_gemm_energy@{nvir}x{naux}", "energy", 180, build)
+    return Case(f"fused_gemm_energy@{nvir}x{naux}", "energy", 240, build)
 
 
 def _fp64vec_case(kind, n):
@@ -261,7 +270,7 @@ def _fp64vec_case(kind, n):
         return [Launch(kind, "f", name, name.strip("_"), rows)], None
 
     return Case(
-        f"fp64_{kind}@{n:.0e}".replace("+0", ""), "fp64vec", 90, build, lnc1=kind == "dotff"
+        f"fp64_{kind}@{n:.0e}".replace("+0", ""), "fp64vec", 120, build, lnc1=kind == "dotff"
     )
 
 
@@ -308,7 +317,7 @@ def _gemm_fp64_case(n, k, scheme="ozaki1"):
 
         if SELFTEST:
             return [Launch("ozaki_gemm", "d", "ozaki_gemm", "ozaki_gemm", [_dev(A[:8, :8])])], e2e
-        with rotation.address_rotation("auto"), _capture() as seen:
+        with arm_scope("auto"), _capture() as seen:
             e2e()
             sync()
         return list(seen.values()), e2e
@@ -318,7 +327,7 @@ def _gemm_fp64_case(n, k, scheme="ozaki1"):
     return Case(
         f"gemm_fp64_{tag}@{n}",
         grp,
-        420,
+        600,
         build,
         note="launches captured from one trnblas.gemm_fp64 call; e2e = the public call",
         lnc1=scheme == "ozaki1",
@@ -397,26 +406,76 @@ def digest(t) -> str:
     return hashlib.sha256(h).hexdigest()[:20]
 
 
-def bir_hash(launch: Launch, policy: str):
-    """The NKI BIR cache hash of the launch's kernel under `policy` (the
-    same in-memory compile the launch used, so normally a cache hit)."""
+# Arms: (address-rotation policy, NKI_COMPILE_MODE). On the TorchNeuron path
+# NKI compiles with neuronx-cc allocation and scheduling (`CompileKernel`
+# applies `disable_backend_optimizations()` unless NKI_COMPILE_MODE is set);
+# there no memloc has a fixed address, so AUTO already leaves rotation on and
+# ENABLE gives the same BIR. The `linear` arms select NKI's linear-scan
+# allocator (the default of a standalone `CompileOptions` build, as in the
+# window-9 measurement), where AUTO opts the fixed addresses out of rotation.
+# They also disable the allocator's silent fallback to neuronx-cc allocation
+# (a failure is recorded), which makes them distinct kernel objects for the
+# torch-neuronx kernel registry and its eager dispatch cache.
+ARM_SPECS = {
+    "auto": ("auto", None),
+    "enable": ("enable", None),
+    "linear": ("auto", "enable-alloc=linear"),
+    "linear_enable": ("enable", "enable-alloc=linear"),
+}
+_nofallback: dict = {}
+
+
+def _no_fallback(k):
+    if not hasattr(k, "disable_nki_alloc_fallback"):
+        return k
+    v = _nofallback.get(id(k))
+    if v is None or v[0] is not k:
+        v = _nofallback[id(k)] = (k, k.disable_nki_alloc_fallback())
+    return v[1]
+
+
+@contextlib.contextmanager
+def arm_scope(arm: str):
+    """The policy of `arm` for every launch inside, and its compile mode."""
+    policy, mode = ARM_SPECS[arm]
+    saved = os.environ.get("NKI_COMPILE_MODE")
+    orig_apply = rotation.apply
+    if mode:
+        os.environ["NKI_COMPILE_MODE"] = mode
+        rotation.apply = lambda k: _no_fallback(orig_apply(k))
+    else:
+        os.environ.pop("NKI_COMPILE_MODE", None)
+    try:
+        with rotation.address_rotation(policy):
+            yield
+    finally:
+        rotation.apply = orig_apply
+        if saved is None:
+            os.environ.pop("NKI_COMPILE_MODE", None)
+        else:
+            os.environ["NKI_COMPILE_MODE"] = saved
+
+
+def bir_hash(launch: Launch, arm: str):
+    """The NKI BIR cache hash of the launch's kernel under `arm` (the same
+    in-memory compile the launch used, so normally a cache hit)."""
     if SELFTEST:
-        return f"selftest-{policy}"
+        return f"selftest-{ARM_SPECS[arm][0]}-{ARM_SPECS[arm][1]}"
     try:
         from nki.framework.torch_native import TorchNativeKernel
         from torch_neuronx.utils import get_platform_target
 
-        with rotation.address_rotation(policy):
+        with arm_scope(arm):
             k = rotation.apply(launch.kernel_obj())
-        tk = k._to_subclass(TorchNativeKernel, target=get_platform_target())
-        return str(tk.get_cache_key(*launch.args))[:20]
+            tk = k._to_subclass(TorchNativeKernel, target=get_platform_target())
+            return str(tk.get_cache_key(*launch.args))[:20]
     except Exception as exc:  # recorded, not fatal
         return f"error: {type(exc).__name__}: {str(exc)[:160]}"
 
 
-def _arm_fn(fn: Callable, policy: str) -> Callable:
+def _arm_fn(fn: Callable, arm: str) -> Callable:
     def run():
-        with rotation.address_rotation(policy):
+        with arm_scope(arm):
             return fn()
 
     return run
@@ -478,16 +537,27 @@ def measure(fns: dict, repeats: int, compile_only: bool, pipe: bool) -> dict:
 
 
 def _compare(rec: dict) -> None:
-    a, e = rec["arms"].get("auto", {}), rec["arms"].get("enable", {})
-    if "digest" in a and "digest" in e:
-        rec["bitwise"] = a["digest"] == e["digest"]
-    if "med_ms" in a and "med_ms" in e and e["med_ms"] > 0:
-        rec["speedup"] = round(a["med_ms"] / e["med_ms"], 3)
-    if "pipe_ms" in a and "pipe_ms" in e and e["pipe_ms"] > 0:
-        rec["pipe_speedup"] = round(a["pipe_ms"] / e["pipe_ms"], 3)
-    ha, he = a.get("bir"), e.get("bir")
-    if ha and he and not ha.startswith("error") and not he.startswith("error"):
-        rec["bir_differs"] = ha != he
+    """auto vs enable as `bitwise` / `speedup` / `pipe_speedup` /
+    `bir_differs`; every other arm against auto in `vs_auto`."""
+    arms = rec["arms"]
+    a = arms.get("auto", {})
+    for arm, e in arms.items():
+        if arm == "auto":
+            continue
+        c: dict = {}
+        if "digest" in a and "digest" in e:
+            c["bitwise"] = a["digest"] == e["digest"]
+        if "med_ms" in a and "med_ms" in e and e["med_ms"] > 0:
+            c["speedup"] = round(a["med_ms"] / e["med_ms"], 3)
+        if "pipe_ms" in a and "pipe_ms" in e and e["pipe_ms"] > 0:
+            c["pipe_speedup"] = round(a["pipe_ms"] / e["pipe_ms"], 3)
+        ha, he = a.get("bir"), e.get("bir")
+        if ha and he and not ha.startswith("error") and not he.startswith("error"):
+            c["bir_differs"] = ha != he
+        if arm == "enable":
+            rec.update(c)
+        else:
+            rec.setdefault("vs_auto", {})[arm] = c
 
 
 # ── bookkeeping ──────────────────────────────────────────────────────────────
@@ -577,6 +647,10 @@ def run(args) -> int:
     env = _env()
     t_start = time.time()
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    bad = [a for a in arms if a not in ARM_SPECS] or ([] if "auto" in arms else ["(no auto)"])
+    if bad:
+        print(f"probe_rotation: bad --arms {bad}; arms: {sorted(ARM_SPECS)}, auto required")
+        return 2
     for c in todo:
         left = args.deadline - (time.time() - t_start)
         need = 1 if SELFTEST else c.est_s
@@ -642,15 +716,17 @@ def run(args) -> int:
 
 
 def _line(rec: dict) -> str:
-    a, e = rec["arms"].get("auto", {}), rec["arms"].get("enable", {})
-
     def ms(r):
         return f"{r['med_ms']:.3f}" if "med_ms" in r else ("ERR" if "error" in r else "-")
 
+    extra = ""
+    for arm, c in rec.get("vs_auto", {}).items():
+        extra += f"  {arm} {ms(rec['arms'][arm])} x{c.get('speedup', '-')} bw={c.get('bitwise')}"
+    a, e = rec["arms"].get("auto", {}), rec["arms"].get("enable", {})
     return (
         f"  {rec['case']:36s} {rec.get('launch', ''):22s} auto {ms(a):>9s} enable {ms(e):>9s} ms"
         f"  x{rec.get('speedup', '-')}  bitwise={rec.get('bitwise')}"
-        f"  bir_differs={rec.get('bir_differs')}"
+        f"  bir_differs={rec.get('bir_differs')}{extra}"
     )
 
 
@@ -666,36 +742,53 @@ def summary(args) -> int:
     latest: dict = {}
     for r in rows:  # last record per (case, launch, lnc, tag)
         latest[(r["case"], r.get("launch"), r["lnc"], r["tag"])] = r
+
+    def ms(r, arm):
+        return r["arms"].get(arm, {}).get("med_ms", "-")
+
+    def vs(r, arm, key):
+        return r.get("vs_auto", {}).get(arm, {}).get(key, "-")
+
     print(
-        "| case | launch | LNC | tag | auto ms | enable ms | speed-up | pipe speed-up "
-        "| bitwise | BIR differs | ENABLE? |"
+        "| case | launch | LNC | tag | auto ms | enable ms | speed-up | bitwise | BIR differs "
+        "| linear ms | x | bitwise | linear+enable ms | x | bitwise | errors |"
     )
-    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for (case, launch, lnc, tag), r in sorted(latest.items(), key=lambda kv: kv[0]):
-        a, e = r["arms"].get("auto", {}), r["arms"].get("enable", {})
-        ok = r.get("bitwise") is True and r.get("speedup", 0) >= args.min_speedup
         err = "; ".join(f"{k}: {v['error'][:60]}" for k, v in r["arms"].items() if "error" in v)
         print(
-            f"| {case} | {launch} | {lnc} | {tag} | {a.get('med_ms', '-')} | {e.get('med_ms', '-')} "
-            f"| {r.get('speedup', '-')} | {r.get('pipe_speedup', '-')} | {_yn(r.get('bitwise'))} "
-            f"| {_yn(r.get('bir_differs'))} | {'yes' if ok else 'no'}{(' (' + err + ')') if err else ''} |"
+            f"| {case} | {launch} | {lnc} | {tag} | {ms(r, 'auto')} | {ms(r, 'enable')} "
+            f"| {r.get('speedup', '-')} | {_yn(r.get('bitwise'))} | {_yn(r.get('bir_differs'))} "
+            f"| {ms(r, 'linear')} | {vs(r, 'linear', 'speedup')} "
+            f"| {_yn(vs(r, 'linear', 'bitwise'))} | {ms(r, 'linear_enable')} "
+            f"| {vs(r, 'linear_enable', 'speedup')} | {_yn(vs(r, 'linear_enable', 'bitwise'))} "
+            f"| {err} |"
         )
-    # Per kernel: ENABLE qualifies when every measured shape is bitwise and
-    # at least --min-speedup faster.
+    # Per kernel and arm (against auto, the shipped launch): an arm qualifies
+    # as a default when every measured shape is bitwise and at least
+    # --min-speedup faster.
     per: dict = {}
     for (_, launch, lnc, tag), r in latest.items():
         per.setdefault((r.get("kernel") or launch, lnc, tag), []).append(r)
     print()
-    print("| kernel | LNC | tag | shapes | speed-up min-max | all bitwise | default ENABLE? |")
-    print("|---|---|---|---|---|---|---|")
+    print(
+        "| kernel | LNC | tag | shapes | arm | speed-up vs auto min-max | all bitwise | qualifies |"
+    )
+    print("|---|---|---|---|---|---|---|---|")
     for (kern, lnc, tag), rs in sorted(per.items()):
-        sp = [r["speedup"] for r in rs if "speedup" in r]
-        bw = all(r.get("bitwise") is True for r in rs)
-        rng = f"{min(sp):.2f}-{max(sp):.2f}" if sp else "-"
-        ok = bw and len(sp) == len(rs) and min(sp) >= args.min_speedup
-        print(
-            f"| {kern} | {lnc} | {tag} | {len(rs)} | {rng} | {_yn(bw)} | {'yes' if ok else 'no'} |"
-        )
+        for arm in ("enable", "linear", "linear_enable"):
+            cs = [r if arm == "enable" else r.get("vs_auto", {}).get(arm) for r in rs]
+            if arm != "enable" and not any(cs):
+                continue
+            cs = [c or {} for c in cs]
+            sp = [c["speedup"] for c in cs if "speedup" in c]
+            bw = all(c.get("bitwise") is True for c in cs)
+            rng = f"{min(sp):.2f}-{max(sp):.2f}" if sp else "-"
+            ok = bw and len(sp) == len(cs) and min(sp) >= args.min_speedup
+            print(
+                f"| {kern} | {lnc} | {tag} | {len(rs)} | {arm} | {rng} | {_yn(bw)} "
+                f"| {'yes' if ok else 'no'} |"
+            )
     if args.json:
         Path(args.json).write_text(json.dumps([latest[k] for k in sorted(latest)], indent=1))
     return 0
@@ -732,7 +825,7 @@ def main(argv=None) -> int:
     pr.add_argument("--cases", default="all", help="groups / ids / id patterns / all / lnc1")
     pr.add_argument("--out", required=True, help="JSONL file (appended; resume state)")
     pr.add_argument("--tag", default="run", help="label of this pass (resume key with LNC)")
-    pr.add_argument("--arms", default=",".join(ARMS))
+    pr.add_argument("--arms", default=",".join(ARMS), help=f"of {sorted(ARM_SPECS)}")
     pr.add_argument("--repeats", type=int, default=20)
     pr.add_argument("--deadline", type=float, default=1080.0, help="s before exit 3")
     pr.add_argument("--compile-only", action="store_true", help="first call + digests only")

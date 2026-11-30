@@ -19,10 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   context manager set it in code, for all kernels or for `fnmatch` patterns
   of kernel names. The policy is applied at launch time with nki's
   `Kernel.with_address_rotation` (nki >= 0.7; older nki launches unchanged
-  with one warning), on the eager-handle, custom-op and XLA routes. NKI
-  keys its compile cache on the policy. `scripts/probe_rotation.py` and
-  `scripts/run_probe_rotation.sh` measure each kernel under the default and
-  under `ENABLE` on a device (bitwise check, warm medians, JSON).
+  with one warning), on the eager-handle, custom-op and XLA routes. On the
+  TorchNeuron path NKI compiles with neuronx-cc allocation (no fixed
+  addresses) unless `NKI_COMPILE_MODE` is set, and there `ENABLE` emits the
+  same BIR as `AUTO` (checked on the host for the GEMM tile, ragged, LNC and
+  SYRK kernels); the policy matters under NKI's linear-scan allocator
+  (`NKI_COMPILE_MODE=enable-alloc=linear`), the default of the standalone
+  builds the speed-up was measured on. `scripts/probe_rotation.py` and
+  `scripts/run_probe_rotation.sh` measure each kernel on a device under
+  AUTO and ENABLE with both allocators (bitwise check, warm medians, BIR
+  hashes, JSON).
 
 ## [0.15.0] — 2026-11-28
 
