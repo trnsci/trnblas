@@ -20,7 +20,7 @@
 #   --lnc 1|2       NEURON_LOGICAL_NC_CONFIG (default 2)
 #   --locks DIR     shared DIR/chip.lock + DIR/core<K>.lock (flock -o) around each
 #                   process; no process starts while DIR/chip.want_x exists
-#   --timeout S     per process, at most 1140 (default 1140)
+#   --timeout S     per process, 60..1140 (default 1140)
 #   --tries N       processes per step (default 8)
 #   --stop-at TIME  start no process at or after this UTC time (default $PROBE_STOP_AT)
 #   --python PY     interpreter (default ${PYTHON:-python3})
@@ -68,7 +68,7 @@ done
 case "$LNC" in 1|2) ;; *) echo "run_probe_rotation: --lnc must be 1 or 2" >&2; exit 2 ;; esac
 case "$CORE" in ''|*[!0-9]*) echo "run_probe_rotation: --core must be a number" >&2; exit 2 ;; esac
 [ "$T" -gt 1140 ] 2>/dev/null && T=1140
-[ "$T" -ge 120 ] 2>/dev/null || { echo "run_probe_rotation: --timeout must be 120..1140" >&2; exit 2; }
+[ "$T" -ge 60 ] 2>/dev/null || { echo "run_probe_rotation: --timeout must be 60..1140" >&2; exit 2; }
 [ -n "$CPUS" ] || CPUS="$((CORE + 2)),$((CORE + 8))"
 stamp() { date -u +%FT%TZ; }
 
@@ -82,7 +82,7 @@ CASES=$STEP
 if [ "$STEP" = compile ]; then CASES=preflight,all,oz2; EXTRA=(--compile-only ${EXTRA[@]+"${EXTRA[@]}"}); fi
 probe=(env NEURON_LOGICAL_NC_CONFIG="$LNC" NEURON_RT_VISIBLE_CORES="$CORE"
   "$PY" -P "$PROBE" run --cases "$CASES" --out "$OUT" --tag "$TAG"
-  --deadline $((T - 60)) ${EXTRA[@]+"${EXTRA[@]}"})
+  --deadline $((T > 240 ? T - 60 : T * 3 / 4)) ${EXTRA[@]+"${EXTRA[@]}"})
 if [ -n "$LOCKS" ]; then
   run=(flock -s -o "$LOCKS/chip.lock" flock -o "$LOCKS/core$CORE.lock"
     "$SELF" --inner "$LOCKS/chip.want_x" "$T" "$CPUS" "${probe[@]}")

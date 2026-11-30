@@ -362,10 +362,11 @@ def all_cases(small: bool = False) -> list[Case]:
 GROUP_ORDER = ("preflight", "gemm", "lnc", "syrk", "energy", "fp64gemm", "fp64vec", "oz2")
 
 
-def select(cases: list[Case], spec: str) -> list[Case]:
+def select(cases: list[Case], spec: str, small: bool = False) -> list[Case]:
     """Comma list of groups, case ids, `all` (every group but preflight and
     oz2), `lnc1` (the LNC=1 spot checks) or fnmatch patterns of ids
-    (`gemm_*@df1`)."""
+    (`gemm_*@df1`). An unknown token exits 2 (with `small`, where some
+    shapes are absent, it is skipped)."""
     out: list[Case] = []
     for tok in [s.strip() for s in spec.split(",") if s.strip()]:
         if tok == "all":
@@ -379,7 +380,9 @@ def select(cases: list[Case], spec: str) -> list[Case]:
         else:
             got = [c for c in cases if c.id == tok]
         if not got:
-            raise SystemExit(f"probe_rotation: no case matches {tok!r} (see `list`)")
+            print(f"probe_rotation: no case matches {tok!r} (see `list`)")
+            if not small:
+                raise SystemExit(2)
         out += [c for c in got if c not in out]
     return out
 
@@ -546,7 +549,8 @@ def _append(path: Path, rec: dict) -> None:
 def run(args) -> int:
     global SELFTEST, DEV
     SELFTEST = args.selftest
-    cases = select(all_cases(small=args.small or args.selftest), args.cases)
+    small = args.small or args.selftest
+    cases = select(all_cases(small=small), args.cases, small)
     out = Path(args.out)
     lnc, tag = _lnc(), args.tag
     old = [r for r in _load(out) if r.get("lnc") == lnc and r.get("tag") == tag]
@@ -575,8 +579,9 @@ def run(args) -> int:
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     for c in todo:
         left = args.deadline - (time.time() - t_start)
-        if left < c.est_s:
-            print(f"probe_rotation: {left:.0f}s left < {c.est_s}s for {c.id}: exit 3 (re-run)")
+        need = 1 if SELFTEST else c.est_s
+        if left < need:
+            print(f"probe_rotation: {left:.0f}s left < {need}s for {c.id}: exit 3 (re-run)")
             return 3
         base = {"case": c.id, "group": c.group, "lnc": lnc, "tag": tag, "route": args.route}
         if starts.get(c.id, 0) >= 2:
