@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fnmatch
 import gc
 import hashlib
 import json
@@ -363,7 +364,8 @@ GROUP_ORDER = ("preflight", "gemm", "lnc", "syrk", "energy", "fp64gemm", "fp64ve
 
 def select(cases: list[Case], spec: str) -> list[Case]:
     """Comma list of groups, case ids, `all` (every group but preflight and
-    oz2), `lnc1` (the LNC=1 spot checks) or `id-prefix*`."""
+    oz2), `lnc1` (the LNC=1 spot checks) or fnmatch patterns of ids
+    (`gemm_*@df1`)."""
     out: list[Case] = []
     for tok in [s.strip() for s in spec.split(",") if s.strip()]:
         if tok == "all":
@@ -372,8 +374,8 @@ def select(cases: list[Case], spec: str) -> list[Case]:
             got = [c for c in cases if c.lnc1]
         elif tok in GROUP_ORDER:
             got = [c for c in cases if c.group == tok]
-        elif tok.endswith("*"):
-            got = [c for c in cases if c.id.startswith(tok[:-1])]
+        elif any(ch in tok for ch in "*?["):
+            got = [c for c in cases if fnmatch.fnmatchcase(c.id, tok)]
         else:
             got = [c for c in cases if c.id == tok]
         if not got:
@@ -722,7 +724,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     pr = sub.add_parser("run")
-    pr.add_argument("--cases", default="all", help="groups / ids / prefix* / all / lnc1")
+    pr.add_argument("--cases", default="all", help="groups / ids / id patterns / all / lnc1")
     pr.add_argument("--out", required=True, help="JSONL file (appended; resume state)")
     pr.add_argument("--tag", default="run", help="label of this pass (resume key with LNC)")
     pr.add_argument("--arms", default=",".join(ARMS))
