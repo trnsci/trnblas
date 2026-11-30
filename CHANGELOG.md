@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Address-rotation knob for the NKI kernels** (#143). By default NKI opts
+  the fixed-address buffers of its allocator out of the compiler's address
+  rotation, so the per-k-step load tiles of the GEMM kernels are reused in
+  place. `TRNBLAS_ADDRESS_ROTATION=auto|enable|disable` (default `auto`,
+  unchanged behaviour) sets the policy for every trnblas kernel launch;
+  `trnblas.set_address_rotation(policy, kernels=None)`,
+  `reset_address_rotation()` and the `address_rotation(policy, kernels=None)`
+  context manager set it in code, for all kernels or for `fnmatch` patterns
+  of kernel names. The policy is applied at launch time with nki's
+  `Kernel.with_address_rotation` (nki >= 0.7; older nki launches unchanged
+  with one warning), on the eager-handle, custom-op and XLA routes. NKI
+  keys its compile cache on the policy. `scripts/probe_rotation.py` and
+  `scripts/run_probe_rotation.sh` measure each kernel under the default and
+  under `ENABLE` on a device (bitwise check, warm medians, JSON).
+
 ## [0.15.0] — 2026-11-28
 
 ### Changed

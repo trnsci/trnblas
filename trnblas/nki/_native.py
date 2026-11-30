@@ -16,13 +16,16 @@ This module deliberately does not use `from __future__ import annotations`:
 
 The kernels are looked up on `dispatch` at call time rather than imported
 by name, so registration itself does not trace or compile anything; the
-first call per input shape does.
+first call per input shape does. Each lookup goes through `rotation.apply`,
+which applies the current address-rotation policy (#143; `auto` by default,
+which returns the kernel unchanged).
 """
 
 import torch
 from torch_neuronx import nki_op
 
 from . import dispatch as _d
+from . import rotation as _rotation
 
 # Fake (meta) implementations: output shape/dtype only, no kernel trace.
 # Used by torch.compile tracing and for meta-device inputs. Each mirrors the
@@ -50,7 +53,7 @@ def _register_gemm(tile: tuple) -> object:
     name = _d._gemm_op_name(*tile)
 
     def gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        return _d._gemm_kernel_registry[tile](a, b)
+        return _rotation.apply(_d._gemm_kernel_registry[tile])(a, b)
 
     gemm.__name__ = name
     return nki_op(f"trnblas::{name}", gemm, mutates_args={}, fake_fn=_fake_gemm)
@@ -58,13 +61,13 @@ def _register_gemm(tile: tuple) -> object:
 
 @nki_op("trnblas::gemm_ragged", mutates_args={}, fake_fn=_fake_gemm)
 def gemm_ragged(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return _d._gemm_kernel_ragged(a, b)
+    return _rotation.apply(_d._gemm_kernel_ragged)(a, b)
 
 
 @nki_op("trnblas::gemm_lnc", mutates_args={}, fake_fn=_fake_gemm)
 def gemm_lnc(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     # Gridless LNC-split GEMM (#79): one program per physical core at LNC=2.
-    return _d._gemm_lnc_kernel(a, b)
+    return _rotation.apply(_d._gemm_lnc_kernel)(a, b)
 
 
 @nki_op(
@@ -73,7 +76,7 @@ def gemm_lnc(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     fake_fn=lambda at, b: at.new_empty((at.shape[1], b.shape[1])),
 )
 def gemm_lnc_tn(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return _d._gemm_lnc_tn_kernel(at, b)
+    return _rotation.apply(_d._gemm_lnc_tn_kernel)(at, b)
 
 
 # ── fp64-class Ozaki GEMM (#22) ──────────────────────────────────────────────
@@ -86,7 +89,7 @@ def gemm_lnc_tn(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 )
 def ozaki_gemm(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     # Gridless: at LNC=2 the two programs split the M tiles by program_id.
-    return _d._ozaki_gemm_kernel(at, b)
+    return _rotation.apply(_d._ozaki_gemm_kernel)(at, b)
 
 
 @nki_op(
@@ -95,7 +98,7 @@ def ozaki_gemm(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     fake_fn=lambda xw: xw.new_empty((xw.shape[0], 1), dtype=torch.float32),
 )
 def ozaki_emax(xw: torch.Tensor) -> torch.Tensor:
-    return _d._ozaki_emax_kernel(xw)
+    return _rotation.apply(_d._ozaki_emax_kernel)(xw)
 
 
 def _ozaki_split_fake(xw, rcs):
@@ -107,7 +110,7 @@ def _ozaki_split_fake(xw, rcs):
 @nki_op("trnblas::ozaki_split", mutates_args={}, fake_fn=_ozaki_split_fake)
 def ozaki_split(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
     # Gridless: at LNC=2 the two programs split the row tiles by program_id.
-    return _d._ozaki_split_kernel(xw, rcs)
+    return _rotation.apply(_d._ozaki_split_kernel)(xw, rcs)
 
 
 @nki_op(
@@ -116,7 +119,7 @@ def ozaki_split(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
     fake_fn=lambda xw: xw.new_empty((1, xw.shape[1] // 2), dtype=torch.float32),
 )
 def ozaki_emax_col(xw: torch.Tensor) -> torch.Tensor:
-    return _d._ozaki_emax_col_kernel(xw)
+    return _rotation.apply(_d._ozaki_emax_col_kernel)(xw)
 
 
 def _ozaki_split_col_fake(xw, rcs):
@@ -128,7 +131,7 @@ def _ozaki_split_col_fake(xw, rcs):
 @nki_op("trnblas::ozaki_split_col", mutates_args={}, fake_fn=_ozaki_split_col_fake)
 def ozaki_split_col(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
     # Gridless: at LNC=2 the two programs split the column tiles by program_id.
-    return _d._ozaki_split_col_kernel(xw, rcs)
+    return _rotation.apply(_d._ozaki_split_col_kernel)(xw, rcs)
 
 
 # ── Ozaki II prototype (#132) ────────────────────────────────────────────────
@@ -141,13 +144,13 @@ def _register_ozaki2(fam: str):
     from . import ozaki2_kernels as _k2
 
     def gemm(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        return _k2.GEMM_KERNELS[fam](at, b)
+        return _rotation.apply(_k2.GEMM_KERNELS[fam])(at, b)
 
     def crt(res: torch.Tensor) -> torch.Tensor:
-        return _k2.CRT_KERNELS[fam](res)
+        return _rotation.apply(_k2.CRT_KERNELS[fam])(res)
 
     def fused(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        return _k2.FUSED_KERNELS[fam](at, b)
+        return _rotation.apply(_k2.FUSED_KERNELS[fam])(at, b)
 
     def gemm_fake(at, b):
         return at.new_empty((at.shape[0], at.shape[2], b.shape[2]), dtype=torch.float32)
@@ -182,7 +185,7 @@ def _register_ozaki2(fam: str):
     fake_fn=lambda a: a.new_empty((a.shape[0], a.shape[0])),
 )
 def syrk(a: torch.Tensor) -> torch.Tensor:
-    return _d._syrk_kernel(a)
+    return _rotation.apply(_d._syrk_kernel)(a)
 
 
 # ── DF-MP2 energy kernels ────────────────────────────────────────────────────
@@ -206,7 +209,9 @@ def mp2_energy(
     eps_vir_col: torch.Tensor,
     eps_vir_row: torch.Tensor,
 ) -> torch.Tensor:
-    return _d._mp2_energy_kernel(t_flat, eps_occ_chunk, eps_occ_full, eps_vir_col, eps_vir_row)
+    return _rotation.apply(_d._mp2_energy_kernel)(
+        t_flat, eps_occ_chunk, eps_occ_full, eps_vir_col, eps_vir_row
+    )
 
 
 @nki_op(
@@ -223,7 +228,9 @@ def fused_gemm_energy(
     eps_vir_col: torch.Tensor,
     eps_vir_row: torch.Tensor,
 ) -> torch.Tensor:
-    return _d._fused_gemm_energy_kernel(b_i, b_j, eps_occ_sum, eps_vir_col, eps_vir_row)
+    return _rotation.apply(_d._fused_gemm_energy_kernel)(
+        b_i, b_j, eps_occ_sum, eps_vir_col, eps_vir_row
+    )
 
 
 @nki_op(
@@ -239,7 +246,7 @@ def batched_pair(
     eps_vir_col: torch.Tensor,
     eps_vir_row: torch.Tensor,
 ) -> torch.Tensor:
-    return _d._batched_pair_kernel(B, eps_occ_row, eps_vir_col, eps_vir_row)
+    return _rotation.apply(_d._batched_pair_kernel)(B, eps_occ_row, eps_vir_col, eps_vir_row)
 
 
 @nki_op(
@@ -257,7 +264,9 @@ def j_batched(
     eps_vir_col: torch.Tensor,
     eps_vir_row: torch.Tensor,
 ) -> torch.Tensor:
-    return _d._j_batched_kernel(b_i, B, eps_occ_i, eps_occ_row, eps_vir_col, eps_vir_row)
+    return _rotation.apply(_d._j_batched_kernel)(
+        b_i, B, eps_occ_i, eps_occ_row, eps_vir_col, eps_vir_row
+    )
 
 
 @nki_op(
@@ -278,7 +287,9 @@ def pair_energy_sym(
     # Gridless: at LNC=2 NKI runs one program per physical core and the kernel
     # splits the j window by program_id; at LNC=1 one program does it all.
     # (`kernel[2]` fails to compile at LNC=1: NCC_EVRF066.)
-    return _d._pair_energy_sym_kernel(bt_i, Bw, eps_occ_i, eps_occ_w, eps_vir_col, eps_vir_row)
+    return _rotation.apply(_d._pair_energy_sym_kernel)(
+        bt_i, Bw, eps_occ_i, eps_occ_w, eps_vir_col, eps_vir_row
+    )
 
 
 # Keyed by the short op name used in `dispatch._launch` / `_call_kernel`.

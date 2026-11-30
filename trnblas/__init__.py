@@ -26,9 +26,13 @@ from .level3 import batched_gemm, gemm, gemm_fp64, metric_inv_half, symm, syrk, 
 # Backend control
 from .nki import (
     HAS_NKI,
+    address_rotation,
+    get_address_rotation,
     get_autotune,
     get_backend,
     get_cores,
+    reset_address_rotation,
+    set_address_rotation,
     set_autotune,
     set_backend,
     set_cores,
@@ -66,4 +70,8 @@ __all__ = [
     "get_backend",
     "set_cores",
     "get_cores",
+    "set_address_rotation",
+    "get_address_rotation",
+    "reset_address_rotation",
+    "address_rotation",
 ]
