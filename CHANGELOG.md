@@ -22,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with one warning), on the eager-handle, custom-op and XLA routes. On the
   TorchNeuron path NKI compiles with neuronx-cc allocation (no fixed
   addresses) unless `NKI_COMPILE_MODE` is set, and there `ENABLE` emits the
-  same BIR as `AUTO` (checked on the host for the GEMM tile, ragged, LNC and
-  SYRK kernels); the policy matters under NKI's linear-scan allocator
+  same BIR as `AUTO` (checked on the host for all 41 non-Ozaki probe
+  launches: GEMM tiles, ragged, LNC, SYRK, DF-MP2 energy, fp64 vector); the policy matters under NKI's linear-scan allocator
   (`NKI_COMPILE_MODE=enable-alloc=linear`), the default of the standalone
   builds the speed-up was measured on. `scripts/probe_rotation.py` and
   `scripts/run_probe_rotation.sh` measure each kernel on a device under
