@@ -396,7 +396,7 @@ def test_probe_script_selftest(tmp_path):
 
     script = Path(__file__).resolve().parents[1] / "scripts" / "probe_rotation.py"
     out = tmp_path / "r.jsonl"
-    cmd = [sys.executable, "-P", str(script), "run", "--selftest", "--repeats", "2"]
+    cmd = [sys.executable, str(script), "run", "--selftest", "--repeats", "2"]
     cmd += ["--cases", "preflight,syrk,energy,fp64vec", "--out", str(out), "--tag", "t"]
     for _ in range(2):
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -407,7 +407,7 @@ def test_probe_script_selftest(tmp_path):
     assert len(res) == 9 and all(x["bitwise"] for x in res)
     assert sum(x["event"] == "case_done" and x["status"] == "ok" for x in recs) == 8
     r = subprocess.run(
-        [sys.executable, "-P", str(script), "summary", str(out)],
+        [sys.executable, str(script), "summary", str(out)],
         capture_output=True,
         text=True,
         timeout=120,
