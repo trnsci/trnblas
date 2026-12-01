@@ -28,8 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not hold every term), as is the float-float `nrm2`, with nine
   `_fp64_*_cols_kernel` kernels. `finish="ff"` and `"partials"` work as for
   `dot`. The kernels take (128, NCH·tpc, G, W, rg) operands: columns go in
-  G groups of rg with rg·W ≤ 512 elements, the widest tile of the
-  single-column kernels. The tile shape never changes a column's bits, and
+  G groups of rg with rg·W ≤ 256 elements by default (Trn2 window 9:
+  256 is 21% faster than 512 at the GP block-CG shape, n = 1e5, R = 33). The tile shape never changes a column's bits, and
   `TRNBLAS_FP64_COLS_FREE` tunes the group width. The `pytorch` backend
   (`reference_partials_cols`) runs the kernels' fp32 operations in the
   same order. Tested bitwise against per-column `dot` / `nrm2` on CPU and

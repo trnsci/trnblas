@@ -75,10 +75,12 @@ COLS_KERNELS: dict[tuple[str, str], str] = {
 }
 # Default free size (elements per partition) of a column group's tiles:
 # rg columns of W lanes, rg W <= COLS_FREE (one column if W alone is wider).
-# 512 is the widest tile of the single-column kernels (W_MAX), so the SBUF
-# footprint per instruction stays the one measured there. Host-side only (it
-# sets the operand shape), so TRNBLAS_FP64_COLS_FREE can tune it per call.
-COLS_FREE = 512
+# 256 is the measured default (Trn2 window 9, trnblas#145): at the GP block-CG
+# shape (n = 1e5, R = 33) it is 21% faster than 512, and ff block-CG runs at
+# 1.027x pairwise (512: 1.06x). Every width gives the same bits. At R = 129,
+# 1024 measured best (256 is 13% slower). Host-side only (it sets the operand
+# shape), so TRNBLAS_FP64_COLS_FREE can tune it per call.
+COLS_FREE = 256
 for _name in list(REDUCE_KERNELS.values()) + list(COLS_KERNELS.values()):
     KERNEL_DTYPES[_name] = frozenset({torch.float32})
 KERNEL_DTYPES["_fp64_probe_alu_kernel"] = frozenset({torch.float32})
