@@ -1,8 +1,9 @@
 """
 Native TorchNeuron registration of the `trnblas.fp64` kernels
 (trnsci/trnsci#169), following `_native.py`: each `trnblas::fp64_*` op calls
-a kernel of `fp64_kernels.py` unchanged, with a fake (meta) implementation
-giving the output shape. Imported lazily by `fp64_kernels.call`, and only on
+a kernel of `fp64_kernels.py` unchanged (under the current address-rotation
+policy, `rotation.apply`), with a fake (meta) implementation giving the
+output shape. Imported lazily by `fp64_kernels.call`, and only on
 the native path; eager calls on plain neuron tensors use the cached
 `torch_neuronx.wrap_nki` handle instead (`dispatch._eager_handle`).
 
@@ -13,6 +14,7 @@ import torch
 from torch_neuronx import nki_op
 
 from . import fp64_kernels as _k
+from . import rotation as _rotation
 
 _NCH = 4
 
@@ -29,13 +31,13 @@ def _register_reduce(name: str, arity: int, ncol: int, dtype=torch.float32):
     if arity == 1:
 
         def op1(x: torch.Tensor) -> torch.Tensor:
-            return _k.kernel(name)(x)
+            return _rotation.apply(_k.kernel(name))(x)
 
         fn = op1
     elif arity == 2:
 
         def op2(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-            return _k.kernel(name)(x, y)
+            return _rotation.apply(_k.kernel(name))(x, y)
 
         fn = op2
     else:
@@ -43,7 +45,7 @@ def _register_reduce(name: str, arity: int, ncol: int, dtype=torch.float32):
         def op4(
             xh: torch.Tensor, xl: torch.Tensor, yh: torch.Tensor, yl: torch.Tensor
         ) -> torch.Tensor:
-            return _k.kernel(name)(xh, xl, yh, yl)
+            return _rotation.apply(_k.kernel(name))(xh, xl, yh, yl)
 
         fn = op4
     fn.__name__ = name.strip("_")
@@ -76,7 +78,7 @@ OPS = {
     fake_fn=lambda a, b: a.new_empty((10, 128, a.shape[1])),
 )
 def fp64_probe_alu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_probe_alu_kernel")(a, b)
+    return _rotation.apply(_k.kernel("_fp64_probe_alu_kernel"))(a, b)
 
 
 @nki_op(
@@ -85,7 +87,7 @@ def fp64_probe_alu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     fake_fn=lambda a, b, c: a.new_empty((5, 128, a.shape[1])),
 )
 def fp64_probe_fma(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_probe_fma_kernel")(a, b, c)
+    return _rotation.apply(_k.kernel("_fp64_probe_fma_kernel"))(a, b, c)
 
 
 @nki_op(
@@ -94,7 +96,7 @@ def fp64_probe_fma(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.T
     fake_fn=lambda a, b: a.new_empty((4, 128, a.shape[1])),
 )
 def fp64_probe_eft(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_probe_eft_kernel")(a, b)
+    return _rotation.apply(_k.kernel("_fp64_probe_eft_kernel"))(a, b)
 
 
 @nki_op(
@@ -103,7 +105,7 @@ def fp64_probe_eft(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     fake_fn=lambda at, b: at.new_empty((2, at.shape[1], b.shape[1])),
 )
 def fp64_probe_pe(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_probe_pe_kernel")(at, b)
+    return _rotation.apply(_k.kernel("_fp64_probe_pe_kernel"))(at, b)
 
 
 @nki_op(
@@ -114,7 +116,7 @@ def fp64_probe_pe(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     ),
 )
 def fp64_ff_bits(hilo: torch.Tensor, ea: torch.Tensor, eb: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_ff_bits_kernel")(hilo, ea, eb)
+    return _rotation.apply(_k.kernel("_fp64_ff_bits_kernel"))(hilo, ea, eb)
 
 
 OPS.update(

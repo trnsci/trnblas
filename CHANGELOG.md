@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Address-rotation knob for the NKI kernels** (#143). By default NKI opts
+  the fixed-address buffers of its allocator out of the compiler's address
+  rotation, so the per-k-step load tiles of the GEMM kernels are reused in
+  place. `TRNBLAS_ADDRESS_ROTATION=auto|enable|disable` (default `auto`,
+  unchanged behaviour) sets the policy for every trnblas kernel launch;
+  `trnblas.set_address_rotation(policy, kernels=None)`,
+  `reset_address_rotation()` and the `address_rotation(policy, kernels=None)`
+  context manager set it in code, for all kernels or for `fnmatch` patterns
+  of kernel names. The policy is applied at launch time with nki's
+  `Kernel.with_address_rotation` (nki >= 0.7; older nki launches unchanged
+  with one warning), on the eager-handle, custom-op and XLA routes. On the
+  TorchNeuron path NKI compiles with neuronx-cc allocation (no fixed
+  addresses) unless `NKI_COMPILE_MODE` is set, and there `ENABLE` emits the
+  same BIR and NEFF as `AUTO`: measured on Trn2 for all 26 kernels at LNC=2
+  and LNC=1, bitwise and 0.96-1.00x. The 3-4x of #143 reproduces only
+  against a standalone `CompileOptions` build's `AUTO` (NKI's default
+  pipeline), which the shipped compile already matches or beats, so the knob
+  stays at `auto` and no kernel defaults to `ENABLE`. `scripts/probe_rotation.py`
+  and `scripts/run_probe_rotation.sh` measure each kernel on a device under
+  AUTO and ENABLE with the shipped, linear-scan and standalone pipelines
+  (bitwise check, warm medians, BIR hashes, JSON).
+
 ## [0.15.0] — 2026-11-28
 
 ### Changed

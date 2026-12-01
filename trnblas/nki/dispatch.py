@@ -21,6 +21,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from . import rotation as _rotation
+
 try:
     import nki
     import nki.isa as nisa
@@ -2187,7 +2189,9 @@ _wrap_nki: Any = None  # torch_neuronx.wrap_nki, resolved on first use; False if
 
 
 def _eager_handle(kernel):
-    """Torch call handle for `kernel`, built once; None if unavailable."""
+    """Torch call handle for `kernel` under the current address-rotation
+    policy (`rotation.apply`), built once per variant; None if unavailable."""
+    kernel = _rotation.apply(kernel)
     entry = _eager_handles.get(id(kernel))
     if entry is not None:
         return entry[1]
@@ -2228,7 +2232,8 @@ def _call_kernel(kernel, op_name: str, *device_tensors: torch.Tensor) -> torch.T
     the XLA path calls `kernel` directly on torch_xla tensors. Operand dtypes
     are checked against `_KERNEL_DTYPES[op_name]` first (TypeError). Eager
     native calls on plain neuron tensors skip the custom-op layer through a
-    cached handle (see above).
+    cached handle (see above). Every route launches the kernel under the
+    current address-rotation policy (`rotation.apply`, #143).
     """
     _check_kernel_operands(op_name, *device_tensors)
     if _get_dispatch_path() == "native":
@@ -2237,7 +2242,7 @@ def _call_kernel(kernel, op_name: str, *device_tensors: torch.Tensor) -> torch.T
             if handle is not None:
                 return handle(*device_tensors)
         return _get_native_ops()[op_name](*device_tensors)
-    return kernel(*device_tensors)
+    return _rotation.apply(kernel)(*device_tensors)
 
 
 def _launch(kernel, op_name: str, *tensors: torch.Tensor) -> torch.Tensor:

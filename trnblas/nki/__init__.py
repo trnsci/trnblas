@@ -16,6 +16,12 @@ from .dispatch import (
     set_backend,
 )
 from .multicore import get_cores, set_cores
+from .rotation import (
+    address_rotation,
+    get_address_rotation,
+    reset_address_rotation,
+    set_address_rotation,
+)
 
 __all__ = [
     "HAS_NKI",
@@ -25,6 +31,10 @@ __all__ = [
     "get_autotune",
     "set_cores",
     "get_cores",
+    "set_address_rotation",
+    "get_address_rotation",
+    "reset_address_rotation",
+    "address_rotation",
     "nki_gemm",
     "nki_batched_gemm",
     "nki_batched_pair_energy",
