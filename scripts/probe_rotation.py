@@ -773,20 +773,26 @@ def summary(args) -> int:
     def vs(r, arm, key):
         return r.get("vs_auto", {}).get(arm, {}).get(key, "-")
 
+    others = [a for a in ARM_SPECS if a != "auto"]
     print(
-        "| case | launch | LNC | tag | auto ms | enable ms | speed-up | bitwise | BIR differs "
-        "| linear ms | x | bitwise | linear+enable ms | x | bitwise | errors |"
+        "| case | launch | LNC | tag | auto ms | "
+        + " | ".join(f"{a} × / bitwise" for a in others)
+        + " | ENABLE BIR differs | errors |"
     )
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("|---|---|---|---|---|" + "---|" * len(others) + "---|---|")
     for (case, launch, lnc, tag), r in sorted(latest.items(), key=lambda kv: kv[0]):
         err = "; ".join(f"{k}: {v['error'][:60]}" for k, v in r["arms"].items() if "error" in v)
+        cells = []
+        for a in others:
+            c = {"speedup": r.get("speedup"), "bitwise": r.get("bitwise")}
+            if a != "enable":
+                c = r.get("vs_auto", {}).get(a, {})
+            sp = c.get("speedup")
+            cells.append("-" if sp is None else f"{sp} / {_yn(c.get('bitwise'))}")
         print(
-            f"| {case} | {launch} | {lnc} | {tag} | {ms(r, 'auto')} | {ms(r, 'enable')} "
-            f"| {r.get('speedup', '-')} | {_yn(r.get('bitwise'))} | {_yn(r.get('bir_differs'))} "
-            f"| {ms(r, 'linear')} | {vs(r, 'linear', 'speedup')} "
-            f"| {_yn(vs(r, 'linear', 'bitwise'))} | {ms(r, 'linear_enable')} "
-            f"| {vs(r, 'linear_enable', 'speedup')} | {_yn(vs(r, 'linear_enable', 'bitwise'))} "
-            f"| {err} |"
+            f"| {case} | {launch} | {lnc} | {tag} | {ms(r, 'auto')} | "
+            + " | ".join(cells)
+            + f" | {_yn(r.get('bir_differs'))} | {err} |"
         )
     # Per kernel and arm (against auto, the shipped launch): an arm qualifies
     # as a default when every measured shape is bitwise and at least
@@ -800,7 +806,7 @@ def summary(args) -> int:
     )
     print("|---|---|---|---|---|---|---|---|")
     for (kern, lnc, tag), rs in sorted(per.items()):
-        for arm in ("enable", "linear", "linear_enable"):
+        for arm in [a for a in ARM_SPECS if a != "auto"]:
             cs = [r if arm == "enable" else r.get("vs_auto", {}).get(arm) for r in rs]
             if arm != "enable" and not any(cs):
                 continue
