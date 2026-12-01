@@ -13,9 +13,9 @@ path NKI compiles a kernel with neuronx-cc allocation and scheduling instead
 (``CompileKernel`` applies ``disable_backend_optimizations()`` unless
 ``NKI_COMPILE_MODE`` selects a mode), so no memloc has a fixed address,
 ``AUTO`` already leaves rotation on, and ``ENABLE`` emits the same BIR: there
-the policy changes nothing. It changes the kernel under
-``NKI_COMPILE_MODE=enable-alloc=linear`` (``scripts/probe_rotation.py``
-measures both).
+the policy changes nothing (measured on Trn2 for every trnblas kernel, #147).
+It changes the kernel under ``NKI_COMPILE_MODE=enable-alloc=linear`` or a
+standalone NKI build (``scripts/probe_rotation.py`` measures both).
 
 The policy is applied to the ``@nki.jit`` kernel object at launch time with
 ``Kernel.with_address_rotation`` (nki >= 0.7). NKI keys its compile cache on
