@@ -9,9 +9,11 @@ calls with the arms interleaved, and appends one JSON line per launch to
 exercises the same launch path as the library (the cached eager handle by
 default, the ``trnblas::`` custom op with ``--route op``).
 
-Arms (``ARM_SPECS``): ``auto`` (the shipped launch), ``enable``, and the two
-policies under NKI's linear-scan allocator, ``linear`` / ``linear_enable``
-(``NKI_COMPILE_MODE=enable-alloc=linear``). On the TorchNeuron path NKI
+Arms (``ARM_SPECS``): ``auto`` (the shipped launch), ``enable``, the two
+policies under NKI's linear-scan allocator in ring mode, ``linear`` /
+``linear_enable`` (``NKI_COMPILE_MODE=enable-alloc=linear``), and the two
+policies under the standalone-build pipeline, ``bopt`` / ``bopt_enable``
+(eager handle built with ``_enable_backend_opt=True``). On the TorchNeuron path NKI
 compiles with neuronx-cc allocation unless NKI_COMPILE_MODE is set, so no
 memloc has a fixed address and ``enable`` should give the same BIR (and NEFF)
 as ``auto``; the window-9 3-4x was measured on standalone `CompileOptions`
@@ -66,7 +68,7 @@ from trnblas import fp64
 from trnblas.nki import dispatch as D
 from trnblas.nki import rotation
 
-ARMS = ("auto", "enable", "linear", "linear_enable")  # see ARM_SPECS
+ARMS = ("auto", "enable", "linear", "linear_enable", "bopt", "bopt_enable")  # see ARM_SPECS
 DEV = "neuron"
 SELFTEST = False
 REPO = Path(__file__).resolve().parents[1]
@@ -416,13 +418,22 @@ def digest(t) -> str:
 # They also disable the allocator's silent fallback to neuronx-cc allocation
 # (a failure is recorded), which makes them distinct kernel objects for the
 # torch-neuronx kernel registry and its eager dispatch cache.
+# The `bopt` arms compile as a standalone `CompileOptions(target, lnc)` build
+# does (the window-9 #143 measurement): the eager handle is built with
+# `torch_neuronx.wrap_nki(kernel, _enable_backend_opt=True)`, so NKI keeps
+# its default pipeline (linear-scan allocation, its default allocation mode)
+# instead of `disable_backend_optimizations()`. They exist on the eager-handle
+# route only (not `--route op`, not e2e rows, where they are skipped).
 ARM_SPECS = {
     "auto": ("auto", None),
     "enable": ("enable", None),
     "linear": ("auto", "enable-alloc=linear"),
     "linear_enable": ("enable", "enable-alloc=linear"),
+    "bopt": ("auto", "bopt"),
+    "bopt_enable": ("enable", "bopt"),
 }
 _nofallback: dict = {}
+_bopt_handles: dict = {}
 
 
 def _no_fallback(k):
@@ -440,16 +451,25 @@ def arm_scope(arm: str):
     policy, mode = ARM_SPECS[arm]
     saved = os.environ.get("NKI_COMPILE_MODE")
     orig_apply = rotation.apply
+    saved_wrap, saved_handles = D._wrap_nki, D._eager_handles
     if mode:
-        os.environ["NKI_COMPILE_MODE"] = mode
         rotation.apply = lambda k: _no_fallback(orig_apply(k))
+    if mode and mode != "bopt":
+        os.environ["NKI_COMPILE_MODE"] = mode
     else:
         os.environ.pop("NKI_COMPILE_MODE", None)
+    if mode == "bopt" and not SELFTEST:
+        import torch_neuronx
+
+        wrap = torch_neuronx.wrap_nki
+        D._wrap_nki = lambda k: wrap(k, _enable_backend_opt=True)
+        D._eager_handles = _bopt_handles
     try:
         with rotation.address_rotation(policy):
             yield
     finally:
         rotation.apply = orig_apply
+        D._wrap_nki, D._eager_handles = saved_wrap, saved_handles
         if saved is None:
             os.environ.pop("NKI_COMPILE_MODE", None)
         else:
@@ -467,7 +487,8 @@ def bir_hash(launch: Launch, arm: str):
 
         with arm_scope(arm):
             k = rotation.apply(launch.kernel_obj())
-            tk = k._to_subclass(TorchNativeKernel, target=get_platform_target())
+            kw = {"_enable_backend_opt": True} if ARM_SPECS[arm][1] == "bopt" else {}
+            tk = k._to_subclass(TorchNativeKernel, target=get_platform_target(), **kw)
             return str(tk.get_cache_key(*launch.args))[:20]
     except Exception as exc:  # recorded, not fatal
         return f"error: {type(exc).__name__}: {str(exc)[:160]}"
@@ -671,12 +692,15 @@ def run(args) -> int:
             if e2e is not None and not args.no_e2e:
                 items.append(("e2e", e2e))
             for label, item in items:
-                fns = {a: _arm_fn(item, a) for a in arms}
+                use = arms
+                if not isinstance(item, Launch) or args.route == "op":  # bopt: eager handle only
+                    use = [a for a in arms if ARM_SPECS[a][1] != "bopt"]
+                fns = {a: _arm_fn(item, a) for a in use}
                 res = measure(fns, args.repeats, args.compile_only, not args.no_pipe)
                 rec = {**base, "event": "result", "launch": label, "t": _now(), "arms": res}
                 if isinstance(item, Launch):
                     rec["kernel"], rec["op"], rec["inputs"] = item.name(), item.op, item.sig()
-                    for a in arms:
+                    for a in use:
                         if "error" not in res[a]:
                             res[a]["bir"] = bir_hash(item, a)
                 else:
@@ -684,7 +708,7 @@ def run(args) -> int:
                 _compare(rec)
                 _append(out, rec)
                 print(_line(rec), flush=True)
-                if any("error" in res[a] for a in arms):
+                if any("error" in res[a] for a in use):
                     status = "arm_error"
             del launches, items
         except Exception as exc:
