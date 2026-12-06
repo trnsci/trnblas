@@ -26,9 +26,12 @@ from .level3 import batched_gemm, gemm, gemm_fp64, metric_inv_half, symm, syrk, 
 # Backend control
 from .nki import (
     HAS_NKI,
+    get_allocator,
     get_autotune,
     get_backend,
     get_cores,
+    reset_allocator,
+    set_allocator,
     set_autotune,
     set_backend,
     set_cores,
@@ -66,4 +69,7 @@ __all__ = [
     "get_backend",
     "set_cores",
     "get_cores",
+    "set_allocator",
+    "get_allocator",
+    "reset_allocator",
 ]

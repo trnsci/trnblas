@@ -21,6 +21,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from . import allocator
+
 try:
     import nki
     import nki.isa as nisa
@@ -2233,11 +2235,21 @@ def _call_kernel(kernel, op_name: str, *device_tensors: torch.Tensor) -> torch.T
     _check_kernel_operands(op_name, *device_tensors)
     if _get_dispatch_path() == "native":
         if _eager_call_ok(device_tensors):
-            handle = _eager_handle(kernel)
-            if handle is not None:
-                return handle(*device_tensors)
+            # under this kernel's allocator (#148); the custom op applies it too
+            out = allocator.launch(kernel, _eager_launch, *device_tensors)
+            if out is not _NO_HANDLE:
+                return out
         return _get_native_ops()[op_name](*device_tensors)
     return kernel(*device_tensors)
+
+
+_NO_HANDLE = object()
+
+
+def _eager_launch(kernel, *device_tensors: torch.Tensor):
+    """`kernel` on its cached eager handle, or `_NO_HANDLE` without one."""
+    handle = _eager_handle(kernel)
+    return _NO_HANDLE if handle is None else handle(*device_tensors)
 
 
 def _launch(kernel, op_name: str, *tensors: torch.Tensor) -> torch.Tensor:

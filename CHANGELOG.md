@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Per-kernel NKI allocator, with `pair_energy_sym` on linear-scan by
+  default** (#148). On the native path NKI compiles every kernel with
+  neuronx-cc allocation unless `NKI_COMPILE_MODE` selects a mode. In
+  window 9 (#147) `NKI_COMPILE_MODE=enable-alloc=linear`, NKI's linear-scan
+  allocator in ring mode, made `pair_energy_sym` 1.17x faster at LNC=2 and
+  1.21x at LNC=1, bitwise, with the DF-MP2 energy step at (64, 512, 2048)
+  going from 127.1 to 108.3 ms. It made the GEMM tiles, `fused_gemm_energy`,
+  SYRK and the Ozaki GEMM slower. So the allocator is now chosen per kernel.
+  - `TRNBLAS_ALLOCATOR=auto|linear|neuronx-cc`, with `pattern=policy`
+    entries for single kernels, and
+    `trnblas.set_allocator(policy, kernels=None)` / `get_allocator` /
+    `reset_allocator`.
+  - `auto` (the default) is the measured table `allocator.DEFAULTS`:
+    linear-scan for `pair_energy_sym_kernel`, so the DF-MP2 energy step
+    (`_nki_pair_energy_sym_impl`, `multicore.sym_rows` and
+    `nki_batched_pair_energy`'s `sym` route) gets it. Every other kernel is
+    unchanged.
+  - A linear-scan kernel is launched as `kernel.disable_nki_alloc_fallback()`,
+    a distinct kernel object with its own torch-neuronx registry entry and
+    NEFF, with `NKI_COMPILE_MODE` set around the launch. This is the
+    configuration measured in window 9. If linear-scan allocation fails,
+    the kernel runs with neuronx-cc allocation, with one
+    `AllocatorFallbackWarning`, and those shapes are not tried again.
+  - This covers the native launch routes: the eager handles, every
+    `trnblas::` custom-op body and the `trnblas.fp64` kernels. The XLA path,
+    the simulator, `torch.compile` graphs and the CPU paths are unaffected.
+  - Tested on the CPU with stand-in kernels on every route, and against
+    the real nki under CI's simulator job (the compile options a launch
+    sees). The device check is
+    `tests/test_nki_native.py -k linear_scan` and `scripts/probe_allocator.py`
+    (pending Trn2 window 10).
+
 ## [0.16.0] — 2026-12-01
 
 ### Added

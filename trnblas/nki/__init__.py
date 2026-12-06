@@ -1,5 +1,6 @@
 """NKI kernel dispatch for Trainium BLAS acceleration."""
 
+from .allocator import get_allocator, reset_allocator, set_allocator
 from .dispatch import (
     HAS_NKI,
     get_autotune,
@@ -25,6 +26,9 @@ __all__ = [
     "get_autotune",
     "set_cores",
     "get_cores",
+    "set_allocator",
+    "get_allocator",
+    "reset_allocator",
     "nki_gemm",
     "nki_batched_gemm",
     "nki_batched_pair_energy",
