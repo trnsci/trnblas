@@ -92,7 +92,8 @@ since it's reused across all auxiliary basis indices P.
   combine on the device too (#125: `_fp64_ff_bits_kernel` per band of output
   rows, in launches of at most 4096 columns at any N, #146; bitwise
   `ozaki.combine`; flagged rows, several K blocks and a failed combine
-  launch keep the host combine). Launch blocks of a resident operand are
+  launch keep the host combine, except that a failed launch raises under
+  `TRNBLAS_REQUIRE_NKI`). Launch blocks of a resident operand are
   views of one stacked copy (#146: a per-block slice copy compiles one
   kernel per offset). `slices` (default 8) is the precision knob. Double-double (fp32
   hi/lo) stays at fp32 accuracy on the device and was dropped. The split runs

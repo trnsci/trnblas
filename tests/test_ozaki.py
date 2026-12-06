@@ -520,11 +520,10 @@ def test_device_combine_flagged_rows_take_the_host(native_reference):
     assert native_reference.combine
 
 
-def test_device_combine_failure_combines_on_the_host(native_reference, monkeypatch):
-    """A failing combine kernel (#146: a compile error) falls back to the
-    host combine for its band, with the same bits and one warning, also
-    under TRNBLAS_REQUIRE_NKI; later calls with that band shape go straight
-    to the host combine. With TRNBLAS_OZAKI_DEVICE_COMBINE=require it raises."""
+@pytest.fixture
+def broken_combine(native_reference, monkeypatch):
+    """The combine kernel fails (#146: a compile error); the list records
+    each attempt. Neither TRNBLAS_REQUIRE_NKI nor the strict mode is set."""
     tries: list = []
 
     def broken(name, *ts, simulate=False):
@@ -532,22 +531,47 @@ def test_device_combine_failure_combines_on_the_host(native_reference, monkeypat
         raise RuntimeError("combine kernel failed to compile")
 
     monkeypatch.setattr(fp64_kernels, "call", broken)
-    A, B = _inputs(130, 90, 600, seed=25)
-    with pytest.raises(RuntimeError, match="compile"):
-        trnblas.gemm_fp64(A, B, slices=4)
+    monkeypatch.setattr(dispatch, "_REQUIRE_NKI", False)
     monkeypatch.setattr(dispatch, "_OZ_COMBINE_STRICT", False)
-    assert dispatch._REQUIRE_NKI
-    tries.clear()
+    return tries
+
+
+@pytest.mark.parametrize("require_nki,strict", [(True, False), (False, True), (True, True)])
+def test_device_combine_failure_raises_when_required(
+    broken_combine, monkeypatch, require_nki, strict
+):
+    """Under TRNBLAS_REQUIRE_NKI (any fallback is an error) or
+    TRNBLAS_OZAKI_DEVICE_COMBINE=require, a failed combine raises, on every
+    call: no host fallback, no remembered failure."""
+    monkeypatch.setattr(dispatch, "_REQUIRE_NKI", require_nki)
+    monkeypatch.setattr(dispatch, "_OZ_COMBINE_STRICT", strict)
+    A, B = _inputs(130, 90, 600, seed=25)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="compile"):
+            trnblas.gemm_fp64(A, B, slices=4)
+    assert len(broken_combine) == 2 and not dispatch._oz_combine_failed
+
+
+def test_device_combine_failure_combines_on_the_host(broken_combine, monkeypatch):
+    """Without TRNBLAS_REQUIRE_NKI, a failed combine falls back to the host
+    combine for its band, with the same bits and one warning; later calls
+    with that band shape go straight to the host combine. Setting
+    TRNBLAS_REQUIRE_NKI afterwards raises again (the memo does not hide it)."""
+    import warnings
+
+    A, B = _inputs(130, 90, 600, seed=25)
     with pytest.warns(dispatch.NkiFallbackWarning, match="device combine failed.*same bits"):
         C = trnblas.gemm_fp64(A, B, slices=4)
     assert torch.equal(C, ozaki.reference_gemm(A, B, 4))
-    assert len(tries) == 1
-    import warnings
-
+    assert len(broken_combine) == 1
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         C2 = trnblas.gemm_fp64(A, B, slices=4)  # no new compile attempt, no warning
-    assert torch.equal(C2, C) and len(tries) == 1
+    assert torch.equal(C2, C) and len(broken_combine) == 1
+    monkeypatch.setattr(dispatch, "_REQUIRE_NKI", True)
+    with pytest.raises(RuntimeError, match="compile"):
+        trnblas.gemm_fp64(A, B, slices=4)
+    assert len(broken_combine) == 2
 
 
 @pytest.mark.parametrize(

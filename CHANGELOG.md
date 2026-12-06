@@ -36,13 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     stack, each launch takes a view of it (an NKI launch is keyed by shapes,
     not offsets), and only a narrower last block takes a copy of its own:
     at most two copies per operand.
-  - A combine launch that fails is no longer an error of the product, also
-    under `TRNBLAS_REQUIRE_NKI`: the band is combined on the host (the same
-    bits) with one `NkiFallbackWarning`, and later bands of that shape skip
-    the device combine instead of compiling it again on every call.
-    `TRNBLAS_OZAKI_DEVICE_COMBINE=require` raises instead (for device
-    validation). The window-9 workaround `TRNBLAS_OZAKI_DEVICE_COMBINE=0` is
-    no longer needed.
+  - A combine launch that fails (compile or run) raises under
+    `TRNBLAS_REQUIRE_NKI`, as before, and under the narrower
+    `TRNBLAS_OZAKI_DEVICE_COMBINE=require` (for device validation). With
+    neither set, the band is combined on the host (the same bits) with one
+    `NkiFallbackWarning`, and later bands of that shape skip the device
+    combine instead of compiling it again on every call. The window-9
+    workaround `TRNBLAS_OZAKI_DEVICE_COMBINE=0` is no longer needed.
   - Tested on CPU (the device route with the CPU twins of the kernels, at
     N = 24,577 to 65,536 and the benzene shape, bitwise `reference_gemm`)
     and under `nki.simulate` (the combine kernel at N = 65,536 with every

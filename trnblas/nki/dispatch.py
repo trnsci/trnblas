@@ -1018,13 +1018,13 @@ def _ozaki_split_ab(device_split: bool):
 # with several K blocks. TRNBLAS_OZAKI_DEVICE_COMBINE=0 keeps the host
 # combine.
 #
-# A combine launch that fails (compile or run) is not an error of the
-# product: the band is combined on the host, with the same bits, and one
-# NkiFallbackWarning, also under TRNBLAS_REQUIRE_NKI (the Ozaki GEMM itself
-# still runs on the device). The band shape is remembered, so later calls do
-# not try that compile again (#146: through 0.16.0 every call recompiled the
-# failing kernel, and TRNBLAS_REQUIRE_NKI made it raise).
-# TRNBLAS_OZAKI_DEVICE_COMBINE=require raises instead (device validation).
+# A combine launch that fails (compile or run) raises under
+# TRNBLAS_REQUIRE_NKI, as every kernel fallback does, and under
+# TRNBLAS_OZAKI_DEVICE_COMBINE=require (the narrower switch, for device
+# validation). Otherwise the band is combined on the host, with the same
+# bits, and one NkiFallbackWarning, and the band shape is remembered, so
+# later calls do not try that compile again (#146: through 0.16.0 every call
+# recompiled the failing kernel).
 
 
 def _oz_combine_setting(value: str) -> tuple[bool, bool]:
@@ -1044,28 +1044,32 @@ def _oz_device_combine(hilo, ea, eb, slices, rows, N, out=None):
     """`ozaki.run`'s `device_combine`: `fp64_kernels.combine_bits_device`
     (under the simulator, on host (hi, lo) through `nki.simulate`). `hilo` is
     the band's list of (hi, lo) column blocks (or one tensor). If the combine
-    fails, the band is combined on the host (same bits) with a warning, and
-    bands of that shape skip the device combine from then on; with
-    TRNBLAS_OZAKI_DEVICE_COMBINE=require it raises."""
+    fails, it raises under TRNBLAS_REQUIRE_NKI or
+    TRNBLAS_OZAKI_DEVICE_COMBINE=require; otherwise the band is combined on
+    the host (same bits) with a warning, and bands of that shape skip the
+    device combine from then on."""
     from .. import ozaki
     from . import fp64_kernels
 
     parts = list(hilo) if isinstance(hilo, (list, tuple)) else [hilo]
     key = (parts[0].shape[1], tuple(int(p.shape[2]) for p in parts), fp64_kernels.combine_cols())
-    if key not in _oz_combine_failed:
+    strict = _REQUIRE_NKI or _OZ_COMBINE_STRICT
+    if strict or key not in _oz_combine_failed:
         try:
             return fp64_kernels.combine_bits_device(
                 parts, ea, eb, slices, rows, N, simulate=_use_simulator(), out=out
             )
         except Exception as exc:
-            if _OZ_COMBINE_STRICT:
+            if strict:
+                if _OZ_COMBINE_STRICT:  # nki_gemm_fp64 re-raises it, not falling back
+                    exc._trnblas_combine_required = True
                 raise
             _oz_combine_failed.add(key)
             lines = str(exc).splitlines()
             warnings.warn(
                 "gemm_fp64 device combine failed — combining bands of "
-                f"{key[0]} x {N} on the host (same bits; set "
-                "TRNBLAS_OZAKI_DEVICE_COMBINE=require to re-raise). First error: "
+                f"{key[0]} x {N} on the host (same bits; set TRNBLAS_REQUIRE_NKI=1 "
+                "or TRNBLAS_OZAKI_DEVICE_COMBINE=require to re-raise). First error: "
                 f"{type(exc).__name__}: {(lines[0] if lines else '')[:200]}",
                 NkiFallbackWarning,
                 stacklevel=3,
@@ -1101,7 +1105,7 @@ def nki_gemm_fp64(A: torch.Tensor, B: torch.Tensor, slices: int) -> torch.Tensor
     except _OzNonFinite:
         return torch.matmul(A, B)
     except Exception as exc:
-        if _REQUIRE_NKI:
+        if _REQUIRE_NKI or getattr(exc, "_trnblas_combine_required", False):
             raise
         _warn_fallback(exc, "Ozaki fp64 GEMM kernel failed — falling back to host fp64")
         return torch.matmul(A, B)
