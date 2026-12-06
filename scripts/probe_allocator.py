@@ -309,6 +309,17 @@ def cmd_summary(args) -> int:
                 f"| {r['case']} | {r['lnc']} | | step vs window-9 baseline "
                 f"{r['window9_baseline_ms']} ms | | | {r['step_vs_window9_baseline']}x | | | | | |"
             )
+    # every arm, LNC and run of one (shape, route) should give the same bits
+    seen: dict = {}
+    for r in rows:
+        for route, res in r["routes"].items():
+            for arm in ARMS:
+                d = res.get(arm, {}).get("digest")
+                if d:
+                    seen.setdefault((tuple(r["shape"]), route), set()).add(d)
+    for (shape, route), ds in sorted(seen.items()):
+        verdict = "same bits" if len(ds) == 1 else f"DIFFERENT BITS {sorted(ds)}"
+        print(f"digests {'x'.join(map(str, shape))} {route}: {verdict} across arms, LNC and runs")
     return 0
 
 
