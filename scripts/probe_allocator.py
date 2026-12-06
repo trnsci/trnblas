@@ -118,8 +118,8 @@ def _cache_key(D, A, kernel, args, policy):
         from nki.framework.torch_native import TorchNativeKernel
         from torch_neuronx.utils import get_platform_target
 
-        k, mode = A.resolve(kernel)
-        with A.compile_mode(mode):
+        k, _mode, env = A._resolve(kernel)
+        with A.compile_mode(env):
             tk = k._to_subclass(TorchNativeKernel, target=get_platform_target())
             return str(tk.get_cache_key(*args))[:20]
     except Exception as exc:  # recorded, not fatal
