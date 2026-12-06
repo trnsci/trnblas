@@ -258,7 +258,7 @@ def cmd_run(args) -> int:
         print("probe_allocator: needs the native TorchNeuron path (or --selftest)")
         return 2
     meta = {"torch": torch.__version__, "trnblas": trnblas.__version__, "selftest": SELFTEST}
-    for mod in ("nki", "torch_neuronx", "neuronxcc"):
+    for mod in () if SELFTEST else ("nki", "torch_neuronx", "neuronxcc"):
         try:
             meta[mod] = getattr(__import__(mod), "__version__", "?")
         except Exception:
