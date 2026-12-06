@@ -167,15 +167,19 @@ trnblas.set_allocator("linear", kernels="syrk_kernel")
 trnblas.reset_allocator()  # back to TRNBLAS_ALLOCATOR / auto
 ```
 
-A linear-scan kernel is launched as `kernel.disable_nki_alloc_fallback()`
-(nki >= 0.7). That is a distinct kernel object, so torch-neuronx caches its
-NEFF apart from the neuronx-cc one. The launch runs with
-`NKI_COMPILE_MODE=enable-alloc=linear` set around it, which matters for the
-first call per shape, when NKI compiles. If linear-scan allocation fails,
-the kernel runs with neuronx-cc allocation for those shapes, with one
-`AllocatorFallbackWarning`. This covers the eager handles, the `trnblas::`
-custom ops and the `trnblas.fp64` kernels. The XLA path, the simulator and
-`torch.compile` graphs are unaffected.
+A linear-scan kernel is launched as a distinct kernel object, so
+torch-neuronx caches its NEFF apart from the neuronx-cc one:
+
+- with nki >= 0.8, `kernel.with_allocation(Allocation.LINEAR)`, which
+  selects the mode itself;
+- with nki 0.7 (SDK 2.33.1, as measured), `kernel.disable_nki_alloc_fallback()`,
+  run with `NKI_COMPILE_MODE=enable-alloc=linear` set around the launch.
+  That matters for the first call per shape, when NKI compiles.
+
+If linear-scan allocation fails, the kernel runs with neuronx-cc allocation
+for those shapes, with one `AllocatorFallbackWarning`. This covers the eager
+handles, the `trnblas::` custom ops and the `trnblas.fp64` kernels. The
+XLA path, the simulator and `torch.compile` graphs are unaffected.
 
 ## GEMM kernel
 

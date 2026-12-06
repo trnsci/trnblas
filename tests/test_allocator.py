@@ -158,13 +158,60 @@ def test_resolve_under_torch_compile_launches_as_is(monkeypatch):
     assert A.resolve(k) == (k, None)
 
 
+class FakeKernel08(FakeKernel):
+    """nki >= 0.8: `with_allocation`, fallback off by default."""
+
+    def __init__(self, name, log=None, allocation=None):
+        super().__init__(name, log, fallback=False)
+        self.allocation = allocation
+
+    def with_allocation(self, allocation):
+        return FakeKernel08(self.__name__, self.log, allocation)
+
+    def disable_nki_alloc_fallback(self):
+        return self  # already off
+
+    def __eq__(self, other):
+        return isinstance(other, FakeKernel08) and (self.__name__, self.allocation) == (
+            other.__name__,
+            other.allocation,
+        )
+
+    __hash__ = None
+
+    def __call__(self, *args):
+        self.log.append((self.allocation, os.environ.get(A.MODE_ENV)))
+        return args[0] * 2 if args else None
+
+
+def test_nki08_route_uses_with_allocation_and_no_env(monkeypatch):
+    LINEAR = object()
+    monkeypatch.setattr(A, "_allocation_linear", lambda: LINEAR)
+    log: list = []
+    k = FakeKernel08("_pair_energy_sym_kernel", log)
+    v, mode, env = A._resolve(k)
+    assert mode == A.LINEAR_MODE and env is None and v.allocation is LINEAR
+    A.run(k, torch.ones(1))
+    assert log == [(LINEAR, None)]  # the kernel selects the mode; no env variable
+
+
+def test_nki07_fallback_already_off_is_not_distinct_and_warns():
+    class Same(FakeKernel):
+        def disable_nki_alloc_fallback(self):
+            return self
+
+    k = Same("_pair_energy_sym_kernel")
+    with pytest.warns(RuntimeWarning, match="distinct"):
+        assert A.resolve(k) == (k, None)
+
+
 def test_old_nki_without_the_variant_warns_once():
     class Old:
         __name__ = "_pair_energy_sym_kernel"
         func = None
 
     k = Old()
-    with pytest.warns(RuntimeWarning, match="nki >= 0.7"):
+    with pytest.warns(RuntimeWarning, match="needs nki >= 0.7"):
         assert A.resolve(k) == (k, None)
     other = Old()
     with warnings.catch_warnings():
@@ -358,10 +405,11 @@ def test_every_custom_op_body_goes_through_the_allocator(op_bodies, monkeypatch)
 
 @pytest.mark.nki_simulator
 def test_real_nki_kernel_gets_linear_scan_compile_options():
-    """With the nki wheel: the shipped `_pair_energy_sym_kernel` launches as
-    a distinct kernel object whose compile options, read inside the launch,
-    select linear-scan allocation (ring) with the silent fallback off; the
-    kernel as shipped keeps neuronx-cc allocation (#147's host check)."""
+    """With the nki wheel (CI installs the newest; the window-9 box has
+    0.7.0): the shipped `_pair_energy_sym_kernel` launches as a distinct
+    kernel object whose compile options, read inside the launch, select
+    linear-scan allocation (ring) with the silent fallback off; the kernel
+    as shipped keeps neuronx-cc allocation (#147's host check)."""
     if not dispatch.HAS_NKI:
         pytest.skip("nki not importable")
     try:
@@ -369,19 +417,21 @@ def test_real_nki_kernel_gets_linear_scan_compile_options():
     except ImportError:
         pytest.skip("this nki has no nki.framework.compiled.CompileKernel")
     k = dispatch._pair_energy_sym_kernel
-    v, mode = A.resolve(k)
+    v, mode, env = A._resolve(k)
     assert mode == A.LINEAR_MODE and v is not k and v != k
+    # nki >= 0.8: the kernel selects the mode itself; nki 0.7: NKI_COMPILE_MODE
+    assert env == (None if hasattr(k, "with_allocation") else A.LINEAR_MODE)
 
     def opts(kern):
         return kern._to_subclass(CompileKernel, target="trn2")._compile_opts()
 
     base = opts(k)
-    with A.compile_mode(mode):
+    with A.compile_mode(env):
         lin = opts(v)
     assert "enable-linear-scan-allocation=false" in base.nki_opt_pipeline_options
     assert "enable-linear-scan-allocation=true" in lin.nki_opt_pipeline_options
     assert "nisa-allocation-mode=ring" in lin.nki_opt_pipeline_options
-    assert lin.nki_alloc_fallback is False and base.nki_alloc_fallback is True
+    assert lin.nki_alloc_fallback is False  # a failed allocation raises (trnblas falls back)
     assert A.resolve(dispatch._syrk_kernel) == (dispatch._syrk_kernel, None)
 
 

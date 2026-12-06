@@ -26,12 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`_nki_pair_energy_sym_impl`, `multicore.sym_rows` and
     `nki_batched_pair_energy`'s `sym` route) gets it. Every other kernel is
     unchanged.
-  - A linear-scan kernel is launched as `kernel.disable_nki_alloc_fallback()`,
-    a distinct kernel object with its own torch-neuronx registry entry and
-    NEFF, with `NKI_COMPILE_MODE` set around the launch. This is the
-    configuration measured in window 9. If linear-scan allocation fails,
-    the kernel runs with neuronx-cc allocation, with one
-    `AllocatorFallbackWarning`, and those shapes are not tried again.
+  - A linear-scan kernel is launched as a distinct kernel object, with its
+    own torch-neuronx registry entry and NEFF.
+    - nki 0.7 (SDK 2.33.1): `kernel.disable_nki_alloc_fallback()` with
+      `NKI_COMPILE_MODE` set around the launch, the configuration measured
+      in window 9.
+    - nki >= 0.8: `kernel.with_allocation(Allocation.LINEAR)`, where the
+      kernel selects the mode itself.
+
+    If linear-scan allocation fails, the kernel runs with neuronx-cc
+    allocation, with one `AllocatorFallbackWarning`, and those shapes are
+    not tried again.
   - This covers the native launch routes: the eager handles, every
     `trnblas::` custom-op body and the `trnblas.fp64` kernels. The XLA path,
     the simulator, `torch.compile` graphs and the CPU paths are unaffected.

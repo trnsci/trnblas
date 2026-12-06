@@ -36,18 +36,21 @@ Sources, highest priority first:
 
 Within a source, the last matching pattern wins over that source's default.
 
-How a launch gets linear-scan allocation. NKI reads ``NKI_COMPILE_MODE``
-when it compiles a kernel, which happens at the first call for each input
-shape, inside the launch. So trnblas launches a linear-scan kernel:
+How a launch gets linear-scan allocation. The kernel is launched as a
+distinct kernel object, so it gets its own torch-neuronx registry entry and
+eager dispatch cache (keyed by kernel, not by compile mode), and can never
+be served the other allocator's NEFF. NKI's own compile and trace caches key
+on the pipeline options. NKI compiles at the first call for each input
+shape, inside the launch.
 
-- with ``NKI_COMPILE_MODE=enable-alloc=linear`` set around the launch (under
-  a lock, then restored);
-- as ``kernel.disable_nki_alloc_fallback()`` (nki >= 0.7). That is a
-  distinct kernel object, so it gets its own torch-neuronx registry entry
-  and eager dispatch cache (keyed by kernel, not by compile mode), and can
-  never be served the other allocator's NEFF. NKI's own compile and trace
-  caches key on the pipeline options. It is also the configuration measured
-  in window 9.
+- nki >= 0.8: ``kernel.with_allocation(Allocation.LINEAR)`` with the
+  fallback off. The kernel itself selects the ``enable-alloc=linear`` compile
+  mode, so no environment variable is set.
+- nki 0.7 (SDK 2.33.1, as measured in window 9):
+  ``kernel.disable_nki_alloc_fallback()``, launched with
+  ``NKI_COMPILE_MODE=enable-alloc=linear`` set around the launch (under a
+  lock, then restored), because NKI reads the mode from the environment when
+  it compiles.
 
 Because NKI's silent fallback is off, a linear-scan allocation failure
 raises. trnblas then launches the kernel as shipped (neuronx-cc allocation),
@@ -59,9 +62,9 @@ the ``trnblas::`` custom ops and the ``trnblas.fp64`` kernels. The XLA
 path, the simulator and the CPU paths never see it, and neither does a
 ``torch.compile`` graph, whose kernels compile after tracing.
 
-One caveat: ``NKI_COMPILE_MODE`` is process-wide while it is set. A kernel
-that another thread compiles during a linear-scan launch's first call gets
-that mode too.
+One caveat for the nki 0.7 route: ``NKI_COMPILE_MODE`` is process-wide
+while it is set, so a kernel that another thread compiles during a
+linear-scan launch's first call gets that mode too.
 """
 
 from __future__ import annotations
@@ -205,56 +208,92 @@ def get_allocator(kernel: Any = None) -> str:
     return DEFAULTS.get(name, "neuronx-cc")
 
 
-_variants: dict[int, tuple[Any, Any]] = {}
-_resolved: dict[tuple, tuple[Any, Any, str | None]] = {}
+# id(kernel) -> (kernel, linear-scan launch object, NKI_COMPILE_MODE to set or None)
+_variants: dict[int, tuple[Any, Any, str | None]] = {}
+_resolved: dict[tuple, tuple[Any, Any, str | None, str | None]] = {}
 _failed: set = set()
 _lock = threading.RLock()
 _warned_unsupported = False
 
 
+def _allocation_linear():
+    """nki >= 0.8's ``Allocation.LINEAR``, or None."""
+    for mod in ("nki.compiler", "nki.framework.kernel"):
+        try:
+            return __import__(mod, fromlist=["Allocation"]).Allocation.LINEAR
+        except (ImportError, AttributeError):
+            continue
+    return None
+
+
+def _make_linear(kernel: Any) -> tuple[Any, str | None] | None:
+    """(launch object, env mode) for linear-scan allocation of ``kernel``,
+    or None when this nki cannot give a distinct one."""
+    if hasattr(kernel, "with_allocation"):  # nki >= 0.8: the kernel selects the mode
+        linear = _allocation_linear()
+        if linear is not None:
+            variant = kernel.with_allocation(linear)
+            if hasattr(variant, "disable_nki_alloc_fallback"):
+                variant = variant.disable_nki_alloc_fallback()
+            if variant != kernel:
+                return variant, None
+    make = getattr(kernel, "disable_nki_alloc_fallback", None)
+    if make is not None:  # nki 0.7: the mode comes from NKI_COMPILE_MODE
+        variant = make()
+        if variant is not kernel and variant != kernel:
+            return variant, LINEAR_MODE
+    return None
+
+
 def _linear_variant(kernel: Any):
     """The linear-scan launch object of ``kernel`` (cached, so handles keyed
-    on it stay valid), or None if this nki cannot make one."""
+    on it stay valid), or None if this nki cannot make a distinct one."""
     entry = _variants.get(id(kernel))
     if entry is not None and entry[0] is kernel:
         return entry[1]
-    make = getattr(kernel, "disable_nki_alloc_fallback", None)
-    if make is None:
+    made = _make_linear(kernel)
+    if made is None:
         global _warned_unsupported
         if not _warned_unsupported:
             _warned_unsupported = True
             warnings.warn(
                 f"trnblas: linear-scan allocation requested for {kernel_name(kernel)!r}, but "
-                "this nki has no Kernel.disable_nki_alloc_fallback (nki >= 0.7); launching "
+                "this nki cannot make a distinct linear-scan kernel (needs nki >= 0.7: "
+                "Kernel.with_allocation or Kernel.disable_nki_alloc_fallback); launching "
                 "with neuronx-cc allocation",
                 RuntimeWarning,
                 stacklevel=4,
             )
         return None
-    variant = make()
-    _variants[id(kernel)] = (kernel, variant)
-    return variant
+    _variants[id(kernel)] = (kernel, *made)
+    return made[0]
 
 
-def resolve(kernel: Any) -> tuple[Any, str | None]:
-    """(kernel object to launch, NKI compile mode to set or None) for
-    ``kernel`` under the current policy. ``(kernel, None)`` means launch it
-    as is."""
+def _resolve(kernel: Any) -> tuple[Any, str | None, str | None]:
+    """(launch object, compile mode or None, NKI_COMPILE_MODE to set or None)."""
     if kernel is None or torch.compiler.is_compiling():
-        return kernel, None
+        return kernel, None, None
     key = (id(kernel), os.environ.get(ENV_VAR, ""), _version)
     hit = _resolved.get(key)
     if hit is not None and hit[0] is kernel:
-        return hit[1], hit[2]
-    out: tuple[Any, str | None] = (kernel, None)
+        return hit[1], hit[2], hit[3]
+    out: tuple[Any, str | None, str | None] = (kernel, None, None)
     if get_allocator(kernel) == "linear":
         variant = _linear_variant(kernel)
         if variant is not None:
-            out = (variant, LINEAR_MODE)
+            out = (variant, LINEAR_MODE, _variants[id(kernel)][2])
     if len(_resolved) > 4096:
         _resolved.clear()
     _resolved[key] = (kernel, *out)
     return out
+
+
+def resolve(kernel: Any) -> tuple[Any, str | None]:
+    """(kernel object to launch, compile mode or None) for ``kernel`` under
+    the current policy: ``(kernel, None)`` launches it as is, ``(variant,
+    LINEAR_MODE)`` with linear-scan allocation."""
+    k, mode, _env = _resolve(kernel)
+    return k, mode
 
 
 @contextlib.contextmanager
@@ -288,14 +327,14 @@ def launch(kernel: Any, fn, *args):
     ``fn(kernel, *args)`` (neuronx-cc allocation), with one
     `AllocatorFallbackWarning`, and those operand shapes keep neuronx-cc
     allocation from then on."""
-    k, mode = resolve(kernel)
+    k, mode, env = _resolve(kernel)
     if mode is None:
         return fn(kernel, *args)
     fkey = (id(kernel), _shapes(args)) if _failed else None
     if fkey is not None and fkey in _failed:
         return fn(kernel, *args)
     try:
-        with compile_mode(mode):
+        with compile_mode(env):
             return fn(k, *args)
     except Exception as exc:
         with _lock:
