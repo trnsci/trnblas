@@ -313,11 +313,14 @@ def native_reference(monkeypatch):
     class Calls(list):
         split: list
         combine: list
+        storages: list
 
     calls = Calls()
+    storages: list = []
 
     def op(at, b):
         calls.append((tuple(at.shape), tuple(b.shape), at.is_contiguous(), b.is_contiguous()))
+        storages.append((at.untyped_storage().data_ptr(), b.untyped_storage().data_ptr()))
         return torch.from_numpy(ozaki.reference_from_digits(at, b))
 
     monkeypatch.setattr(dispatch, "HAS_NKI", True)
@@ -339,6 +342,9 @@ def native_reference(monkeypatch):
         monkeypatch.setattr(dispatch, name, object(), raising=False)
     monkeypatch.setattr(dispatch, "_OZ_DEVICE_SPLIT", True)
     monkeypatch.setattr(dispatch, "_OZ_DEVICE_COMBINE", True)
+    monkeypatch.setattr(dispatch, "_OZ_COMBINE_STRICT", True)  # a combine bug fails the test
+    monkeypatch.setattr(dispatch, "_oz_combine_failed", set())
+    monkeypatch.delenv("TRNBLAS_OZAKI_COMBINE_COLS", raising=False)
     combine_calls: list = []
 
     def ff_bits(name, *ts, simulate=False):
@@ -349,6 +355,7 @@ def native_reference(monkeypatch):
     monkeypatch.setattr(fp64_kernels, "call", ff_bits)
     calls.split = split_calls
     calls.combine = combine_calls
+    calls.storages = storages
     return calls
 
 
@@ -514,20 +521,47 @@ def test_device_combine_flagged_rows_take_the_host(native_reference):
 
 
 def test_device_combine_failure_combines_on_the_host(native_reference, monkeypatch):
-    """A failing combine kernel falls back to the host combine for its band
-    (same bits), with a warning; under TRNBLAS_REQUIRE_NKI it raises."""
+    """A failing combine kernel (#146: a compile error) falls back to the
+    host combine for its band, with the same bits and one warning, also
+    under TRNBLAS_REQUIRE_NKI; later calls with that band shape go straight
+    to the host combine. With TRNBLAS_OZAKI_DEVICE_COMBINE=require it raises."""
+    tries: list = []
 
     def broken(name, *ts, simulate=False):
+        tries.append(tuple(ts[0].shape))
         raise RuntimeError("combine kernel failed to compile")
 
     monkeypatch.setattr(fp64_kernels, "call", broken)
     A, B = _inputs(130, 90, 600, seed=25)
     with pytest.raises(RuntimeError, match="compile"):
         trnblas.gemm_fp64(A, B, slices=4)
-    monkeypatch.setattr(dispatch, "_REQUIRE_NKI", False)
-    with pytest.warns(UserWarning, match="device combine failed"):
+    monkeypatch.setattr(dispatch, "_OZ_COMBINE_STRICT", False)
+    assert dispatch._REQUIRE_NKI
+    tries.clear()
+    with pytest.warns(dispatch.NkiFallbackWarning, match="device combine failed.*same bits"):
         C = trnblas.gemm_fp64(A, B, slices=4)
     assert torch.equal(C, ozaki.reference_gemm(A, B, 4))
+    assert len(tries) == 1
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        C2 = trnblas.gemm_fp64(A, B, slices=4)  # no new compile attempt, no warning
+    assert torch.equal(C2, C) and len(tries) == 1
+
+
+@pytest.mark.parametrize(
+    "value,want",
+    [
+        ("1", (True, False)),
+        ("require", (True, True)),
+        ("STRICT", (True, True)),
+        ("0", (False, False)),
+        ("off", (False, False)),
+    ],
+)
+def test_device_combine_setting(value, want):
+    assert dispatch._oz_combine_setting(value) == want
 
 
 def test_device_combine_off_uses_host_combine(native_reference, monkeypatch):
@@ -560,6 +594,130 @@ def test_run_bands_writes_in_place():
     assert C.untyped_storage().nbytes() == 8 * (384 + 128) * 700
 
 
+# ── wide products (#146) ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "widths,cols,rt,want",
+    [
+        ([1024] * 5, 4096, 8, [(0, 4096, 0, 4), (4096, 1024, 4, 5)]),
+        ([1024] * 4 + [3], 4096, 8, [(0, 4099, 0, 5)]),  # 3 columns: too few flag columns
+        ([1024] * 4 + [4], 4096, 8, [(0, 4096, 0, 4), (4096, 4, 4, 5)]),
+        ([1024] * 3 + [124], 4096, 1, [(0, 3196, 0, 4)]),
+        ([1024] * 3, 0, 8, [(0, 3072, 0, 3)]),  # 0: one launch
+        ([1024] * 3, 512, 8, [(0, 1024, 0, 1), (1024, 1024, 1, 2), (2048, 1024, 2, 3)]),
+        ([5000], 4096, 8, [(0, 5000, 0, 1)]),  # one block wider than cols
+        ([300, 300, 300], 600, 1, [(0, 600, 0, 2), (600, 300, 2, 3)]),
+    ],
+)
+def test_combine_groups(widths, cols, rt, want):
+    got = fp64_kernels.combine_groups(widths, cols, rt)
+    assert got == want
+    assert sum(w for _, w, _, _ in got) == sum(widths)
+
+
+@pytest.mark.parametrize(
+    "M,K,N",
+    [(21, 114, 63612), (130, 128, 24577), (128, 64, 32768), (300, 50, 65536)],
+    ids=["benzene_Y", "24k", "32k", "64k"],
+)
+def test_wide_n_device_combine_route(native_reference, M, K, N):
+    """gemm_fp64 at N >= 24k on the device route (#146): the combine runs in
+    launches of at most COMBINE_COLS columns (two widths per band height),
+    the Ozaki launches see 1024-column B blocks cut from one copy, and the
+    result is `reference_gemm` bit for bit."""
+    A, B = _inputs(M, K, N, seed=N)
+    C = trnblas.gemm_fp64(A, B, slices=3)
+    assert C.shape == (M, N) and C.is_contiguous()
+    assert torch.equal(C, ozaki.reference_gemm(A, B, 3))
+    cols = fp64_kernels.COMBINE_COLS
+    Mp = ozaki._round_up(M, 128)
+    assert len(native_reference.combine) == -(-N // cols)
+    assert {s[2] for s in native_reference.combine} <= {cols, N % cols or cols}
+    assert all(s == (2, Mp, s[2]) for s in native_reference.combine)
+    nb = -(-N // ozaki.LAUNCH_N)
+    assert len(native_reference) == nb
+    # every full 1024-column B block is a view of one stack; the last its own copy
+    b_storages = {b for _, b in native_reference.storages}
+    assert len(b_storages) == (1 if N % ozaki.LAUNCH_N == 0 else 2)
+    assert {s[1][2] for s in native_reference} <= {ozaki.LAUNCH_N, N % ozaki.LAUNCH_N}
+
+
+def test_wide_n_combine_whole_band(native_reference, monkeypatch):
+    """TRNBLAS_OZAKI_COMBINE_COLS=0: one combine launch per band (0.16's layout)."""
+    monkeypatch.setenv("TRNBLAS_OZAKI_COMBINE_COLS", "0")
+    A, B = _inputs(130, 70, 24577, seed=31)
+    assert torch.equal(trnblas.gemm_fp64(A, B, slices=2), ozaki.reference_gemm(A, B, 2))
+    assert native_reference.combine == [(2, 256, 24577)]
+
+
+@pytest.mark.filterwarnings("ignore:overflow encountered:RuntimeWarning")  # host threads
+def test_wide_n_flagged_rows_per_group(native_reference):
+    """Flagged rows are recombined on the host for the columns of their own
+    combine launch only; results stay bitwise."""
+    A, B = _inputs(140, 60, 9000, seed=32)
+    A[3] *= 1e300
+    B[:, 8] *= 1e10  # C[3, 8] overflows: flags row 3 in the first launch
+    A[130] *= 1e-300
+    B[:, 8500] *= 1e-12  # C[130, 8500] is subnormal: flags row 130 in the third launch
+    with np.errstate(all="ignore"):
+        C = trnblas.gemm_fp64(A, B, slices=4)
+        ref = ozaki.reference_gemm(A, B, 4)
+    assert torch.equal(C.view(torch.int64), ref.view(torch.int64))
+    assert C[3, 8].isinf() and 0 < C[130, 8500].abs() < 2.2e-308
+    assert len(native_reference.combine) == 3
+
+
+def test_tiny_last_block_joins_the_previous_launch(native_reference):
+    """N = 4097 with 1024-row bands: the 1-column last block has too few flag
+    columns for 8 row tiles, so it joins the launch before it."""
+    A, B = _inputs(1024, 40, 4097, seed=33)
+    assert torch.equal(trnblas.gemm_fp64(A, B, slices=2), ozaki.reference_gemm(A, B, 2))
+    assert native_reference.combine == [(2, 1024, 4097)]
+
+
+def test_device_blocks_copy_once_per_width(native_reference, monkeypatch):
+    """A resident operand's launch blocks: one stacked copy for the blocks
+    of the first width and one copy for a narrower last block, however many
+    blocks (#146: one copy per block compiled one kernel per offset)."""
+    copies: list = []
+    real_tiles, real_slice = dispatch._oz_tiles, dispatch._oz_slice
+
+    def tiles(blk, kmajor, k0, kb, w, nt):
+        copies.append(("tiles", kmajor, w, nt))
+        return real_tiles(blk, kmajor, k0, kb, w, nt)
+
+    def one(blk, kmajor, k0, kb, x0, xb):
+        copies.append(("slice", kmajor, x0, xb))
+        return real_slice(blk, kmajor, k0, kb, x0, xb)
+
+    monkeypatch.setattr(dispatch, "_oz_tiles", tiles)
+    monkeypatch.setattr(dispatch, "_oz_slice", one)
+    A, B = _inputs(2500, 100, 5000, seed=34)  # A row-major: (k, Mp, Kp), not K-major
+    assert torch.equal(trnblas.gemm_fp64(A, B, slices=2), ozaki.reference_gemm(A, B, 2))
+    assert sorted(copies) == sorted(
+        [
+            ("tiles", False, 1024, 2),  # A: 2 full M blocks, transposed in the copy
+            ("slice", False, 2048, 512),  # A: the last (padded) M block, 2560 - 2048
+            ("tiles", True, 1024, 4),  # B: 4 full N blocks
+            ("slice", True, 4096, 904),  # B: the last N block
+        ]
+    )
+
+
+@pytest.mark.parametrize("kmajor", [True, False])
+def test_oz_tiles_are_the_blocks(kmajor):
+    """`_oz_tiles` entry j is block j of the operand, K-major."""
+    g = torch.Generator().manual_seed(5)
+    k, Kp, X = 3, 256, 700
+    blk = torch.randn((k, Kp, X) if kmajor else (k, X, Kp), generator=g).to(torch.bfloat16)
+    t = dispatch._oz_tiles(blk, kmajor, 128, 128, 200, 3)
+    assert t.shape == (3, k, 128, 200) and t.is_contiguous()
+    for j in range(3):
+        ref = dispatch._oz_slice(blk, kmajor, 128, 128, 200 * j, 200)
+        assert torch.equal(t[j], ref) and t[j].is_contiguous()
+
+
 def fp64_kernels_host_combine(hilo, ea, eb, k, rows, N, out):
     """combine_bits_device's host logic around the CPU stand-in kernel."""
     import unittest.mock
@@ -570,3 +728,40 @@ def fp64_kernels_host_combine(hilo, ea, eb, k, rows, N, out):
         lambda name, *ts, simulate=False: torch.from_numpy(fp64.ff_bits_kernel_reference(*ts)),
     ):
         return fp64_kernels.combine_bits_device(hilo, ea, eb, k, rows, N, out=out)
+
+
+def test_probe_ozaki_wide_selftest(tmp_path, monkeypatch, capsys):
+    """`scripts/probe_ozaki_wide.py` (the window probe of #146) end to end on
+    the CPU stand-ins: a JSON line per case with the checks passing, and the
+    summary table."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "probe_ozaki_wide.py"
+    spec = importlib.util.spec_from_file_location("probe_ozaki_wide", path)
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    for name in (
+        "HAS_NKI",
+        "_USE_SIMULATOR",
+        "_dispatch_path",
+        "_NEURON_DEVICE",
+        "_OZ_DEVICE_SPLIT",
+        "_OZ_DEVICE_COMBINE",
+        "_native_ops",
+    ):
+        monkeypatch.setattr(dispatch, name, getattr(dispatch, name))
+    monkeypatch.setattr(dispatch, "_ozaki_gemm_kernel", None, raising=False)
+    monkeypatch.setattr(fp64_kernels, "call", fp64_kernels.call)
+    monkeypatch.setenv("TRNBLAS_OZAKI_COMBINE_COLS", "4096")
+    out = tmp_path / "res.jsonl"
+    rc = probe.main(
+        ["run", "130x64x5000", "--selftest", "--slices", "2", "--reps", "1", "--out", str(out)]
+    )
+    assert rc == 0
+    (rec,) = [__import__("json").loads(x) for x in out.read_text().splitlines()]
+    assert rec["ok"] and rec["bitwise_vs_host_combine"] and rec["bitwise_vs_reference"]
+    assert rec["combine_shapes"] == [904, 4096] and rec["combine_launches_per_call"] == 2
+    assert not rec["warnings"]
+    assert probe.main(["summary", str(out)]) == 0
+    assert "| 130x64x5000 |" in capsys.readouterr().out

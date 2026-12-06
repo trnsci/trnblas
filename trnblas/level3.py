@@ -156,8 +156,9 @@ def gemm_fp64(
     concatenated along K), and each group is folded into a VectorE TwoSum
     (hi, lo) pair. The combine, RN64(hi + lo) times the power-of-two scales,
     runs on the device too (#125; bitwise the host combine `ozaki.combine`,
-    which covers flagged rows, several K blocks and
-    TRNBLAS_OZAKI_DEVICE_COMBINE=0).
+    which covers flagged rows, several K blocks,
+    TRNBLAS_OZAKI_DEVICE_COMBINE=0 and, with a warning, a combine launch
+    that fails; launches of at most 4096 columns, any N, #146).
 
     `slices` is the precision knob: k (k + 1) / 2 slice GEMMs. Measured on
     Trn2 (max |C - C_exact| / (|A| |B|), normal data): about 1e-12 at k = 6,
