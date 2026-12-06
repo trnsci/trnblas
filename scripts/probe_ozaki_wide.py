@@ -102,13 +102,19 @@ def _selftest_setup(D, ozaki, fp64, fp64_kernels):
         "ozaki_gemm": lambda at, b: torch.from_numpy(ozaki.reference_from_digits(at, b))
     }
     D._ozaki_gemm_kernel = object()
+    D._wrap_nki = False  # no torch_neuronx import (and no runtime) in the selftest
     fp64_kernels.call = lambda name, *ts, simulate=False: torch.from_numpy(
         fp64.ff_bits_kernel_reference(*ts)
     )
+    global SELFTEST
+    SELFTEST = True
+
+
+SELFTEST = False
 
 
 def _sync(D):
-    with contextlib.suppress(Exception):
+    if not SELFTEST:
         D._device_synchronize()
 
 
@@ -228,7 +234,7 @@ def cmd_run(args) -> int:
         print("probe_ozaki_wide: needs the native TorchNeuron path (or --selftest)")
         return 2
     meta = {"torch": torch.__version__, "selftest": bool(args.selftest)}
-    for mod in ("nki", "torch_neuronx", "neuronxcc"):
+    for mod in () if args.selftest else ("nki", "torch_neuronx", "neuronxcc"):
         with contextlib.suppress(Exception):
             meta[mod] = getattr(__import__(mod), "__version__", "?")
     t_start = time.time()

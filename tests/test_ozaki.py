@@ -749,6 +749,7 @@ def test_probe_ozaki_wide_selftest(tmp_path, monkeypatch, capsys):
         "_OZ_DEVICE_SPLIT",
         "_OZ_DEVICE_COMBINE",
         "_native_ops",
+        "_wrap_nki",
     ):
         monkeypatch.setattr(dispatch, name, getattr(dispatch, name))
     monkeypatch.setattr(dispatch, "_ozaki_gemm_kernel", None, raising=False)
