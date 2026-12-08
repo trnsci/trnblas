@@ -215,3 +215,107 @@ def test_ff_bits_kernel_reference_equals_kernel_output(shape, lnc, monkeypatch):
     ok = ref[R:, : R // 128].T.reshape(-1) == 0
     assert not ok[31] and not ok[6]  # an inf; results below the normal range
     assert np.array_equal(got[:R][ok], ref[:R][ok])
+
+
+# ── wide N (#146) ─────────────────────────────────────────────────────────────
+
+
+def _sbuf_free_sizes(monkeypatch):
+    """Record the free size (elements per partition) of every SBUF tile the
+    kernels allocate through `nl.ndarray` (all the combine's tiles are 4-byte)."""
+    import math
+
+    import nki.language as nl
+
+    sizes: list = []
+    real = nl.ndarray
+
+    def ndarray(shape, dtype=None, buffer=None, *args, **kwargs):
+        if buffer is None or buffer is nl.sbuf or buffer == nl.sbuf:
+            sizes.append(math.prod(tuple(shape)[1:]))
+        return real(shape, dtype, buffer if buffer is not None else nl.sbuf, *args, **kwargs)
+
+    monkeypatch.setattr(nl, "ndarray", ndarray)
+    return sizes
+
+
+@pytest.mark.parametrize("lnc", ["1", "2"])
+@pytest.mark.parametrize("R,N", [(128, 65536), (256, 24577)])
+def test_ff_bits_kernel_wide_n_bounded_sbuf(R, N, lnc, monkeypatch):
+    """#146: through 0.16.0 the kernel zeroed its flag rows from one
+    (128, 2 N) SBUF tile, 8 N bytes per partition, which failed to compile
+    above N ~ 24k (NCC_INLA001 at N = 63,612). Now no SBUF tile is wider
+    than 2 _FB_W words at any N, and the output is the reference's."""
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+    rng = np.random.default_rng(R + N)
+    hilo = _ozaki_like(R, N, rng).numpy()
+    ea = rng.integers(-300, 300, (R, 1)).astype(np.float32)
+    eb = rng.integers(-300, 300, (1, N)).astype(np.float32)
+    ea[5] = 1000
+    sizes = _sbuf_free_sizes(monkeypatch)
+    with np.errstate(all="ignore"):
+        got = np.asarray(nki.simulate(K.kernel("_fp64_ff_bits_kernel"))(hilo, ea, eb))
+        ref = F.ff_bits_kernel_reference(hilo, ea, eb)
+    monkeypatch.undo()
+    if not sizes:
+        pytest.skip("nl.ndarray is not reachable for instrumentation in this nki")
+    assert max(sizes) <= 2 * K._FB_W
+    assert np.array_equal(got[R:], ref[R:])
+    ok = ref[R:, : R // 128].T.reshape(-1) == 0
+    assert not ok[5] and not ok[31]
+    assert np.array_equal(got[:R][ok], ref[:R][ok])
+
+
+@pytest.mark.parametrize("lnc", [1, 2])
+@pytest.mark.parametrize("N", [24577, 65536])
+def test_ff_bits_kernel_wide_n_mlir_verifies(N, lnc):
+    source_to_mlir(
+        K.kernel("_fp64_ff_bits_kernel"),
+        np.ones((2, 128, N), np.float32),
+        np.zeros((128, 1), np.float32),
+        np.zeros((1, N), np.float32),
+        target="trn2",
+        lnc=lnc,
+        frontend=FrontendKind.TRACER,
+    ).verify()
+
+
+@pytest.mark.parametrize("cols", [None, 0, 1000])
+def test_combine_bits_device_column_blocks(cols, monkeypatch):
+    """`combine_bits_device` on a band given as column blocks (as gemm_fp64
+    passes it, #146), combined in launches of at most `cols` columns (None:
+    COMBINE_COLS; 0: one launch), equals `ozaki.combine` bit for bit,
+    flagged rows included."""
+    from trnblas import ozaki
+
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
+    R, M = 256, 250
+    widths = [1024] * 5 + [300]
+    N = sum(widths)
+    rng = np.random.default_rng(7)
+    hilo = _ozaki_like(R, N, rng)
+    eA = rng.integers(-300, 300, R)
+    eB = rng.integers(-300, 300, N)
+    eA[5], eA[6] = 1000, -1000
+    parts, c = [], 0
+    for w in widths:
+        parts.append(hilo[:, :, c : c + w].contiguous())
+        c += w
+    calls: list = []
+    real = K.call
+
+    def call(name, *ts, simulate=False):
+        calls.append(tuple(ts[0].shape))
+        return real(name, *ts, simulate=simulate)
+
+    monkeypatch.setattr(K, "call", call)
+    with np.errstate(all="ignore"):
+        got = K.combine_bits_device(parts, eA, eB, 8, M, N, simulate=True, cols=cols)
+        ref = ozaki.combine(hilo, eA, eB, 8, M, N)
+    assert torch.equal(got.view(torch.int64), ref.view(torch.int64))
+    want = {
+        None: [(2, R, 4096), (2, R, 1324)],
+        0: [(2, R, N)],
+        1000: [(2, R, 1024)] * 5 + [(2, R, 300)],
+    }
+    assert calls == want[cols]

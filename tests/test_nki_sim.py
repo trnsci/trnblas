@@ -242,6 +242,39 @@ class TestOzakiSimulator:
         assert torch.equal(C.view(torch.int64), ref.view(torch.int64))
         assert C[3, 8].isinf()
 
+    @pytest.mark.parametrize("lnc", ["1", "2"])
+    def test_gemm_fp64_wide_n(self, lnc, monkeypatch):
+        """#146: N = 24577 (past the old ~24k SBUF limit of the combine)
+        with the default launch blocks: 1024-column Ozaki launches cut from
+        one stacked copy of B, the combine in 4096-column launches, a flagged
+        row; bitwise `reference_gemm`."""
+        import numpy as np
+
+        from trnblas import gemm_fp64, ozaki
+        from trnblas.nki import dispatch, fp64_kernels
+
+        monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+        monkeypatch.setattr(dispatch, "_OZ_COMBINE_STRICT", True)
+        calls: list = []
+        real = fp64_kernels.call
+
+        def call(name, *ts, simulate=False):
+            calls.append(tuple(ts[0].shape))
+            return real(name, *ts, simulate=simulate)
+
+        monkeypatch.setattr(fp64_kernels, "call", call)
+        g = torch.Generator().manual_seed(24577)
+        A = torch.randn(130, 128, generator=g, dtype=torch.float64)
+        B = torch.randn(128, 24577, generator=g, dtype=torch.float64)
+        A[3] *= 1e300
+        B[:, 8] *= 1e10  # C[3, 8] overflows: a flagged row
+        with np.errstate(all="ignore"):
+            C = gemm_fp64(A, B, slices=2)
+            ref = ozaki.reference_gemm(A, B, 2)
+        assert torch.equal(C.view(torch.int64), ref.view(torch.int64))
+        assert C[3, 8].isinf()
+        assert calls == [(2, 256, 4096)] * 6 + [(2, 256, 1)]  # 6 * 4096 + 1: tail of 1 col, rt = 2
+
 
 class TestOzakiDeviceSplitSim:
     """The device split kernels (#123) under nki.simulate: the digits and

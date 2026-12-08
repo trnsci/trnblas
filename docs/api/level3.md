@@ -55,14 +55,18 @@ How it works:
    the float64 words built on the device by `_fp64_ff_bits_kernel`
    (`trnblas.fp64`, #134) from exact fp32 and bitvec ops, bitwise equal to
    the host combine `trnblas.ozaki.combine`. The (hi, lo) blocks of one band
-   of output rows stay on the device, are joined along N, and one launch per
-   band writes the band's words, which are downloaded straight into the
+   of output rows stay on the device and are combined in launches of at
+   most 4096 columns (`TRNBLAS_OZAKI_COMBINE_COLS`; any N, #146), whose
+   words are joined on the device and downloaded straight into the
    result's storage. Rows the kernel flags (a non-finite element, or a
    result outside the normal float64 range: overflow or gradual underflow)
    are recombined on the host, as are products with several K blocks;
-   `TRNBLAS_OZAKI_DEVICE_COMBINE=0` keeps the host combine. Measured on
-   Trn2 for one 4096 × 4096 block: 14.5 ms against 79.4 ms for the
-   download and host combine.
+   `TRNBLAS_OZAKI_DEVICE_COMBINE=0` keeps the host combine. A combine
+   launch that fails raises under `TRNBLAS_REQUIRE_NKI` (or
+   `TRNBLAS_OZAKI_DEVICE_COMBINE=require`); otherwise that band shape is
+   combined on the host, with the same bits and one `NkiFallbackWarning`.
+   Measured on Trn2 for one 4096 × 4096 block: 14.5 ms against 79.4 ms for
+   the download and host combine.
 
 Properties:
 
