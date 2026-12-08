@@ -1165,12 +1165,15 @@ def call(name: str, *tensors: torch.Tensor, simulate: bool = False) -> torch.Ten
         return torch.from_numpy(np.ascontiguousarray(nki.simulate(k)(*arrs)))
     from . import dispatch as D
 
-    xs = [t if t.device.type == "neuron" else t.to("neuron") for t in tensors]
+    dev = D._NEURON_DEVICE
+    xs = [t if t.device.type == dev else t.to(dev) for t in tensors]
     xs = [t.contiguous() for t in xs]
     if D._eager_call_ok(xs):
-        h = D._eager_handle(k)
-        if h is not None:
-            return h(*xs)
+        from . import allocator
+
+        out = allocator.launch(k, D._eager_launch, *xs)  # #148; the custom op applies it too
+        if out is not D._NO_HANDLE:
+            return out
     from . import _native_fp64
 
     return _native_fp64.OPS[name](*xs)

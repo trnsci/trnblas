@@ -145,6 +145,41 @@ See [Installation](../installation.md#two-neuron-pytorch-lineages).
 | `TRNSCI_NKI_DISPATCH=auto\|native\|xla` | Suite-wide. Forces the native or XLA dispatch path. |
 | `TRNBLAS_BATCHED_PAIR_CHUNK_THRESHOLD=<n>` | Overrides batched-pair routing (default 4096 on XLA, 3072 on native). |
 | `TRNBLAS_NATIVE_GEMM=auto\|nki\|aten\|host\|lnc` | Native path. Overrides the measured GEMM-family route; see [Installation](../installation.md#runtime-environment-variables). |
+| `TRNBLAS_ALLOCATOR=auto\|linear\|neuronx-cc[,pattern=policy...]` | Native path. The NKI allocator per kernel; see [NKI allocator](#nki-allocator). |
+
+## NKI allocator
+
+On the native path NKI compiles each kernel with neuronx-cc allocation and
+scheduling unless `NKI_COMPILE_MODE` selects a compile mode.
+`NKI_COMPILE_MODE=enable-alloc=linear` selects NKI's linear-scan allocator
+(ring mode). On Trn2 (window 9, #147) it made the DF-MP2 `pair_energy_sym`
+kernel 1.17x faster at LNC=2 and 1.21x at LNC=1, with bitwise equal
+outputs: the energy step at (nocc, nvir, naux) = (64, 512, 2048) went from
+127.1 to 108.3 ms. Most other kernels were slower, so trnblas picks the
+allocator per kernel (#148):
+
+```python
+import trnblas
+
+trnblas.get_allocator("pair_energy_sym_kernel")  # "linear" (the auto table)
+trnblas.set_allocator("neuronx-cc")  # every kernel as in 0.16
+trnblas.set_allocator("linear", kernels="syrk_kernel")
+trnblas.reset_allocator()  # back to TRNBLAS_ALLOCATOR / auto
+```
+
+A linear-scan kernel is launched as a distinct kernel object, so
+torch-neuronx caches its NEFF apart from the neuronx-cc one:
+
+- with nki >= 0.8, `kernel.with_allocation(Allocation.LINEAR)`, which
+  selects the mode itself;
+- with nki 0.7 (SDK 2.33.1, as measured), `kernel.disable_nki_alloc_fallback()`,
+  run with `NKI_COMPILE_MODE=enable-alloc=linear` set around the launch.
+  That matters for the first call per shape, when NKI compiles.
+
+If linear-scan allocation fails, the kernel runs with neuronx-cc allocation
+for those shapes, with one `AllocatorFallbackWarning`. This covers the eager
+handles, the `trnblas::` custom ops and the `trnblas.fp64` kernels. The
+XLA path, the simulator and `torch.compile` graphs are unaffected.
 
 ## GEMM kernel
 

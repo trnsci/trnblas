@@ -12,6 +12,7 @@ No `from __future__ import annotations`: `nki_op` reads the live annotations.
 import torch
 from torch_neuronx import nki_op
 
+from . import allocator as _alloc
 from . import fp64_kernels as _k
 
 _NCH = 4
@@ -36,13 +37,13 @@ def _register_reduce(name: str, arity: int, ncol: int, dtype=torch.float32, fake
     if arity == 1:
 
         def op1(x: torch.Tensor) -> torch.Tensor:
-            return _k.kernel(name)(x)
+            return _alloc.run(_k.kernel(name), x)
 
         fn = op1
     elif arity == 2:
 
         def op2(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-            return _k.kernel(name)(x, y)
+            return _alloc.run(_k.kernel(name), x, y)
 
         fn = op2
     else:
@@ -50,7 +51,7 @@ def _register_reduce(name: str, arity: int, ncol: int, dtype=torch.float32, fake
         def op4(
             xh: torch.Tensor, xl: torch.Tensor, yh: torch.Tensor, yl: torch.Tensor
         ) -> torch.Tensor:
-            return _k.kernel(name)(xh, xl, yh, yl)
+            return _alloc.run(_k.kernel(name), xh, xl, yh, yl)
 
         fn = op4
     fn.__name__ = name.strip("_")
@@ -97,7 +98,7 @@ OPS.update(
     fake_fn=lambda a, b: a.new_empty((10, 128, a.shape[1])),
 )
 def fp64_probe_alu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_probe_alu_kernel")(a, b)
+    return _alloc.run(_k.kernel("_fp64_probe_alu_kernel"), a, b)
 
 
 @nki_op(
@@ -106,7 +107,7 @@ def fp64_probe_alu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     fake_fn=lambda a, b, c: a.new_empty((5, 128, a.shape[1])),
 )
 def fp64_probe_fma(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_probe_fma_kernel")(a, b, c)
+    return _alloc.run(_k.kernel("_fp64_probe_fma_kernel"), a, b, c)
 
 
 @nki_op(
@@ -115,7 +116,7 @@ def fp64_probe_fma(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.T
     fake_fn=lambda a, b: a.new_empty((4, 128, a.shape[1])),
 )
 def fp64_probe_eft(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_probe_eft_kernel")(a, b)
+    return _alloc.run(_k.kernel("_fp64_probe_eft_kernel"), a, b)
 
 
 @nki_op(
@@ -124,7 +125,7 @@ def fp64_probe_eft(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     fake_fn=lambda at, b: at.new_empty((2, at.shape[1], b.shape[1])),
 )
 def fp64_probe_pe(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_probe_pe_kernel")(at, b)
+    return _alloc.run(_k.kernel("_fp64_probe_pe_kernel"), at, b)
 
 
 @nki_op(
@@ -135,7 +136,7 @@ def fp64_probe_pe(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     ),
 )
 def fp64_ff_bits(hilo: torch.Tensor, ea: torch.Tensor, eb: torch.Tensor) -> torch.Tensor:
-    return _k.kernel("_fp64_ff_bits_kernel")(hilo, ea, eb)
+    return _alloc.run(_k.kernel("_fp64_ff_bits_kernel"), hilo, ea, eb)
 
 
 OPS.update(

@@ -255,6 +255,46 @@ class TestNativeDevicePolicy:
         assert called == [1]
         assert float(e) == pytest.approx(_pair_reference(B, eps_occ, eps_vir), rel=1e-5)
 
+    @pytest.mark.parametrize(
+        "nocc,nvir,naux", [(5, 19, 71), (4, 130, 129), (7, 256, 384), (64, 512, 2048)]
+    )
+    def test_pair_energy_sym_linear_scan_is_bitwise(
+        self, require_nki, monkeypatch, nocc, nvir, naux
+    ):
+        """#148: `pair_energy_sym` defaults to NKI linear-scan allocation; its
+        energy step (one launch per row through the custom op) and a single
+        eager launch give the bits of the shipped (neuronx-cc) allocation."""
+        import warnings
+
+        from trnblas.nki import allocator
+
+        monkeypatch.setenv("TRNBLAS_PAIR_ENERGY", "sym")
+        B = 0.1 * _host(nocc, nvir, naux)
+        eps_occ = -1.0 - torch.rand(nocc, generator=torch.Generator().manual_seed(2))
+        eps_vir = 0.5 + torch.rand(nvir, generator=torch.Generator().manual_seed(3))
+        Bd, eod, evd = B.to(DEV), eps_occ.to(DEV), eps_vir.to(DEV)
+        dims = D._pair_sym_dims(nocc, nvir, naux)
+        Bt, Bx, eo2, ex, evc, evr = D._pair_sym_feeds(Bd, eod, evd, dims)
+        nd = dims["nd_pad"]
+        one = (Bt[0], Bx[0:nd], eo2[:, 0:1].contiguous(), ex[:, 0:nd].contiguous(), evc, evr)
+        k = D._pair_energy_sym_kernel
+        out = {}
+        try:
+            for policy in ("neuronx-cc", "auto"):
+                trnblas.set_allocator(policy)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", allocator.AllocatorFallbackWarning)
+                    step = D._nki_pair_energy_sym_impl(Bd, eod, evd).cpu()
+                    launch = D._call_kernel(k, "pair_energy_sym", *one).cpu()
+                out[policy] = (step, launch, allocator.resolve(k)[1])
+        finally:
+            trnblas.reset_allocator()
+        assert out["neuronx-cc"][2] is None and out["auto"][2] == allocator.LINEAR_MODE
+        for a, b in zip(out["neuronx-cc"][:2], out["auto"][:2], strict=True):
+            assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+        ref = _pair_reference(B, eps_occ, eps_vir)
+        assert float(out["auto"][0]) == pytest.approx(ref, rel=1e-5)
+
     def test_pair_energy_small_resident_goes_to_aten(self, require_nki, monkeypatch):
         monkeypatch.delenv("TRNBLAS_PAIR_ENERGY", raising=False)
         monkeypatch.setattr(

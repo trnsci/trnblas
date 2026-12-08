@@ -32,6 +32,7 @@ trnblas/
 │   └── nki/
 │       ├── __init__.py
 │       ├── dispatch.py      # auto/pytorch/nki dispatch, NKI kernels, native/XLA path selection
+│       ├── allocator.py     # per-kernel NKI allocator: linear-scan for pair_energy_sym (#148), TRNBLAS_ALLOCATOR
 │       ├── _native.py       # TorchNeuron custom ops (nki_op), loaded lazily
 │       ├── fp64_kernels.py  # trnblas.fp64 NKI kernels (reductions + E0 probe kernels)
 │       ├── _native_fp64.py  # their trnblas::fp64_* nki_op registrations
