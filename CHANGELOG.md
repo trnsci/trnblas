@@ -46,6 +46,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `tests/test_nki_native.py -k linear_scan` and `scripts/probe_allocator.py`
     (pending Trn2 window 10).
 
+### Fixed
+
+- **`gemm_fp64` at wide N: the device combine compiles at any N, and the
+  launch blocks no longer compile one copy each** (#146). Found by the
+  staged-precision DF-SCF runbook on Trn2 (trnsci#196, window 9).
+  - `_fp64_ff_bits_kernel` zeroed its 128 flag rows from one (128, 2N) int32
+    SBUF tile, 8N bytes per partition, so every product wider than about
+    24k columns failed at NEFF compile (`NCC_INLA001 ... Allocated memory
+    out of bound`, N = 63,612 for the benzene half-transform). It now zeroes
+    them in (128, 1024) tiles, and only the columns past the flags, so its
+    SBUF use is the same at every N.
+  - The combine of a band of output rows now runs in launches of at most
+    4096 columns (`fp64_kernels.COMBINE_COLS`, the width measured in window
+    9; `TRNBLAS_OZAKI_COMBINE_COLS` overrides it, 0 is one launch per band
+    as in 0.15-0.16). Consecutive 1024-column Ozaki blocks are joined on the
+    device into a launch, and the launches' words are joined along N on the
+    device and downloaded once, straight into the result as before. So the
+    combine compiles for at most two widths per band height, whatever N is.
+    Flagged rows are recombined on the host for their launch's columns only.
+  - A resident operand's launch blocks were cut by one device copy each,
+    and each copy compiled its own kernel: the copy of a slice is keyed by
+    its offset. A wide product therefore compiled the same copy once per
+    1024-column block (183 per slice count at n_ao 250 in trnsci#196,
+    about 1-1.6 h of cold compile per precision level at n_ao 490, and
+    270-500 s of NEFF loads per level in a new process). Now all blocks of
+    the first block width are cut by one copy into a (blocks, k, kb, w)
+    stack, each launch takes a view of it (an NKI launch is keyed by shapes,
+    not offsets), and only a narrower last block takes a copy of its own:
+    at most two copies per operand.
+  - A combine launch that fails (compile or run) raises under
+    `TRNBLAS_REQUIRE_NKI`, as before, and under the narrower
+    `TRNBLAS_OZAKI_DEVICE_COMBINE=require` (for device validation). With
+    neither set, the band is combined on the host (the same bits) with one
+    `NkiFallbackWarning`, and later bands of that shape skip the device
+    combine instead of compiling it again on every call. The window-9
+    workaround `TRNBLAS_OZAKI_DEVICE_COMBINE=0` is no longer needed.
+  - Tested on CPU (the device route with the CPU twins of the kernels, at
+    N = 24,577 to 65,536 and the benzene shape, bitwise `reference_gemm`)
+    and under `nki.simulate` (the combine kernel at N = 65,536 with every
+    SBUF tile at most 1024 words wide, LNC=1 and 2; gemm_fp64 at N = 24,577).
+    The device check is `tests/test_ozaki_neuron.py -k wide_n` and
+    `scripts/probe_ozaki_wide.py` (pending Trn2 window 10).
+
 ## [0.16.0] — 2026-12-01
 
 ### Added

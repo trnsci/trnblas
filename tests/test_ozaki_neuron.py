@@ -222,6 +222,23 @@ def test_device_combine_equals_host_combine(require_nki, monkeypatch, shape, k):
     )
 
 
+@pytest.mark.parametrize("N", [24576, 32768, 65536, 63612], ids=lambda n: f"N{n}")
+def test_device_combine_wide_n(require_nki, monkeypatch, N):
+    """#146: past N ~ 24k the combine kernel did not compile (an 8 N-byte
+    SBUF tile). Now it runs in launches of at most COMBINE_COLS columns, and
+    must give the host combine's bits (a failed combine raises here, no
+    silent host fallback); 63612 is the trnsci#196 benzene half-transform."""
+    monkeypatch.setattr(D, "_OZ_COMBINE_STRICT", True)
+    M, K = (21, 114) if N == 63612 else (128, 128)
+    A, B = inputs(M, K, N, seed=N)
+    dev = trnblas.gemm_fp64(A, B)
+    monkeypatch.setattr(D, "_OZ_DEVICE_COMBINE", False)
+    host = trnblas.gemm_fp64(A, B)
+    assert torch.equal(dev.view(torch.int64), host.view(torch.int64))
+    assert torch.equal(dev.view(torch.int64), ozaki.reference_gemm(A, B, 8).view(torch.int64))
+    _digest_check(f"ozaki_wide_{M}x{K}x{N}", hashlib.sha256(dev.numpy().tobytes()).hexdigest())
+
+
 def test_device_combine_time(require_nki, monkeypatch):
     """End to end at 4096^3 (k = 8), device combine against the host combine
     (printed; the full timing table is `scripts/probe_ozaki2.py e2e`). The

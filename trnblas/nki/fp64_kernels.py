@@ -1095,16 +1095,33 @@ if HAS_NKI:
         exponents. Returns (R + 128, 2 N) int32: rows 0 .. R - 1 are the
         little-endian words of the R x N float64 results (a plain view on the
         host), and out[R + p, b] flags row 128 b + p (1: an element of it is
-        out of the handled range; take the host combine). Elementwise, so any
-        LNC split gives the same bits; at LNC=2 the programs take halves of
-        the row tiles (an odd middle tile is computed by both, identically)."""
+        out of the handled range; take the host combine); the rest of the flag
+        rows is 0. Elementwise, so any LNC split gives the same bits; at LNC=2
+        the programs take halves of the row tiles (an odd middle tile is
+        computed by both, identically).
+
+        SBUF use does not depend on N: no tile is wider than 2 _FB_W words.
+        (Through 0.16.0 the flag rows were zeroed from one (128, 2 N) tile,
+        8 N bytes per partition, which overflowed SBUF above N ~ 24k, #146.)
+        Only columns RT .. 2 N - 1 of the flag rows are zeroed: some program
+        always writes the RT flag columns, so no zero store overlaps a flag
+        store of the other program."""
         R = hilo.shape[1]
         N = hilo.shape[2]
         out = nl.ndarray((R + 128, 2 * N), dtype=nl.int32, buffer=nl.shared_hbm)
         RT = R // 128
-        z = nl.ndarray((128, 2 * N), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.memset(dst=z, value=0)
-        nl.store(out[R : R + 128, 0 : 2 * N], value=z)
+        ZW = 2 * _FB_W
+        ZF = (2 * N - RT) // ZW
+        ztail = 2 * N - RT - ZF * ZW
+        if ZF:
+            z = nl.ndarray((128, ZW), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.memset(dst=z, value=0)
+            for c in nl.sequential_range(ZF):
+                nl.store(out[R : R + 128, RT + c * ZW : RT + c * ZW + ZW], value=z)
+        if ztail:
+            zt = nl.ndarray((128, ztail), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.memset(dst=zt, value=0)
+            nl.store(out[R : R + 128, RT + ZF * ZW : 2 * N], value=zt)
         n_prog = nl.num_programs() if nl.program_ndim() > 0 else 1
         per = (RT + n_prog - 1) // n_prog
         if n_prog > 1:
@@ -1232,43 +1249,111 @@ def lnc() -> int:
     return int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
 
 
+# Columns of one `_fp64_ff_bits_kernel` launch in the gemm_fp64 device combine
+# (#146). A band of output rows arrives as the Ozaki kernel's (hi, lo) blocks
+# of at most `ozaki.LAUNCH_N` columns; consecutive blocks are joined (on the
+# device) into groups of at most this many columns, each group is one combine
+# launch, and the groups' words are joined along N on the device and
+# downloaded once. So the combine compiles for at most two widths per band
+# height (this one and the band's last group), whatever N is: 4096 is the
+# width measured on Trn2 (window 9, 1.23 ms per 1024-row band). 0 combines a
+# whole band in one launch (the 0.15-0.16 layout; with #146's kernel fix it
+# compiles at any N). `TRNBLAS_OZAKI_COMBINE_COLS` overrides it per call.
+COMBINE_COLS = 4096
+
+
+def combine_cols() -> int:
+    """Columns per device-combine launch: TRNBLAS_OZAKI_COMBINE_COLS, else
+    `COMBINE_COLS` (0 or less: one launch per band)."""
+    v = os.environ.get("TRNBLAS_OZAKI_COMBINE_COLS", "").strip()
+    return int(v) if v else COMBINE_COLS
+
+
+def combine_groups(widths, cols: int, rt: int) -> list[tuple[int, int, int, int]]:
+    """Combine launches over column blocks of `widths` (in order):
+    [(c0, w, i0, i1)], the launch of blocks i0 .. i1 - 1, columns c0 ..
+    c0 + w - 1. Consecutive blocks join until the next one would pass `cols`
+    columns (a block wider than `cols` is a launch of its own; `cols` <= 0:
+    one launch). A last launch with fewer than rt / 2 columns, too narrow
+    for the flags of rt row tiles, joins the one before it."""
+    groups: list[list[int]] = []
+    c0 = i0 = w = 0
+    for i, wi in enumerate(widths):
+        if i > i0 and cols > 0 and w + wi > cols:
+            groups.append([c0, w, i0, i])
+            c0, i0, w = c0 + w, i, 0
+        w += wi
+    groups.append([c0, w, i0, len(widths)])
+    if len(groups) > 1 and 2 * groups[-1][1] < rt:
+        last = groups.pop()
+        groups[-1][1] += last[1]
+        groups[-1][3] = last[3]
+    return [tuple(g) for g in groups]
+
+
+def _host_cat(parts) -> torch.Tensor:
+    hs = [p.detach().to("cpu") for p in parts]
+    return hs[0] if len(hs) == 1 else torch.cat(hs, dim=2)
+
+
 def combine_bits_device(
-    hilo: torch.Tensor, eA, eB, slices: int, M: int, N: int, simulate=False, out=None
+    hilo, eA, eB, slices: int, M: int, N: int, simulate=False, out=None, cols=None
 ):
-    """`ozaki.combine` of one launch block, with the RN64 and the scaling on
-    the device (`_fp64_ff_bits_kernel`): float64 (M, N) on the host, equal to
-    `ozaki.combine(hilo, eA, eB, slices, M, N)` bit for bit (flagged rows are
-    recomputed on the host). `hilo` (2, Rp, >= N) float32, Rp a multiple of
-    128, on the device (on the host under `simulate`). `out`: optional host
-    int32 (Rp + 128, 2 N) buffer to download into (pinned, reused)."""
+    """`ozaki.combine` of one band of output rows, with the RN64 and the
+    scaling on the device (`_fp64_ff_bits_kernel`): float64 (M, N) on the
+    host, equal to `ozaki.combine(hilo, eA, eB, slices, M, N)` bit for bit
+    (flagged rows are recomputed on the host).
+
+    `hilo` is the band's (hi, lo): one (2, Rp, >= N) float32 tensor, or a
+    list of (2, Rp, n_j) column blocks whose n_j add up to N (the Ozaki
+    kernel's launches, in order). Rp is a multiple of 128; the blocks are on
+    the device (on the host under `simulate`). The blocks are combined in
+    launches of at most `cols` columns (`combine_cols()` by default; see
+    `COMBINE_COLS` and `combine_groups`), and the launches' words are joined
+    along N on the device and downloaded once. `out`: optional host int32
+    (Rp + 128, 2 N) buffer to download into (pinned, reused)."""
     from .. import ozaki
 
-    Rp = hilo.shape[1]
+    parts = list(hilo) if isinstance(hilo, (list, tuple)) else [hilo]
+    if len(parts) == 1 and parts[0].shape[2] != N:
+        parts = [parts[0][:, :, :N]]
+    widths = [int(p.shape[2]) for p in parts]
+    if sum(widths) != N:
+        raise ValueError(f"combine_bits_device: column blocks {widths} do not add up to N = {N}")
+    Rp = parts[0].shape[1]
+    rt = Rp // 128
     off = ozaki.exponent_offset(slices)
     E_a = np.asarray(eA[:M], np.int64) + off
     E_b = np.asarray(eB[:N], np.int64)
+    groups = combine_groups(widths, combine_cols() if cols is None else cols, rt)
     big = max(np.abs(E_a).max(initial=0), np.abs(E_b).max(initial=0)) >= 1 << 22
-    if big or Rp % 128 or Rp // 128 > 2 * N:
-        return ozaki.combine(hilo.to("cpu"), eA, eB, slices, M, N)
-    hl = hilo if hilo.shape[2] == N else hilo[:, :, :N]
-    hl = hl.contiguous()
+    if big or Rp % 128 or any(2 * w < rt for _, w, _, _ in groups):
+        return ozaki.combine(_host_cat(parts), eA, eB, slices, M, N)
     ea = np.zeros((Rp, 1), np.float32)
     ea[:M, 0] = E_a
     eb = E_b.astype(np.float32)[None, :]
-    dev = hl.device
-    res = call(
-        "_fp64_ff_bits_kernel",
-        hl,
-        torch.from_numpy(ea).to(dev),
-        torch.from_numpy(np.ascontiguousarray(eb)).to(dev),
-        simulate=simulate,
-    )
+    dev = parts[0].device
+    ea_t = torch.from_numpy(ea).to(dev)
+    hls, outs = [], []
+    for c0, w, i0, i1 in groups:
+        hl = parts[i0] if i1 - i0 == 1 else torch.cat(parts[i0:i1], dim=2)
+        hl = hl.contiguous()
+        eb_t = torch.from_numpy(np.ascontiguousarray(eb[:, c0 : c0 + w])).to(dev)
+        hls.append(hl)
+        outs.append(call("_fp64_ff_bits_kernel", hl, ea_t, eb_t, simulate=simulate))
+    # one download: the launches' (Rp + 128, 2 w) words side by side are the
+    # band's (Rp + 128, 2 N) words, launch g's flags in columns 2 c0 .. 2 c0 + rt - 1
+    res = outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
     host = res.to("cpu") if out is None else out.copy_(res)
     o = host.numpy()
     C = o[:Rp].view(np.float64)[:M]  # a view: no copy
-    flags = o[Rp : Rp + 128, : Rp // 128].T.reshape(-1)[:M]
-    bad = np.nonzero(flags)[0]
-    if len(bad):
-        sub = hilo.to("cpu")[:, torch.from_numpy(bad)]
-        C[bad] = ozaki.combine(sub, np.asarray(eA)[bad], eB, slices, len(bad), N).numpy()
+    eA_, eB_ = np.asarray(eA), np.asarray(eB)
+    for (c0, w, _, _), hl in zip(groups, hls, strict=True):
+        flags = o[Rp : Rp + 128, 2 * c0 : 2 * c0 + rt].T.reshape(-1)[:M]
+        bad = np.nonzero(flags)[0]
+        if len(bad):
+            sub = hl.to("cpu")[:, torch.from_numpy(bad)]
+            C[bad, c0 : c0 + w] = ozaki.combine(
+                sub, eA_[bad], eB_[c0 : c0 + w], slices, len(bad), w
+            ).numpy()
     return torch.from_numpy(C)
