@@ -4157,11 +4157,11 @@ if HAS_NKI:
     _OZS_EW = 2048  # fp64 columns per tile of the exponent pass
 
     # Rolled tile loops (#162). NKI 0.8's `nl.affine_range` and
-    # `nl.sequential_range` are Python ranges: the trace repeats the ~200
-    # instructions of a tile for every tile, and so does the allocation pass
-    # behind each NEFF-cache key, once per process and specialization. A
+    # `nl.sequential_range` are Python ranges: the trace repeats a tile's
+    # ~150 instructions (k = 8) for every tile, and so does the MLIR -> BIR
+    # pass behind each NEFF-cache key, once per process and specialization.
     # `_ozaki_split_col_kernel` of a DF-SCF exchange operand (250 x 301500)
-    # traced 1180 tiles. `_ozs_loop` traces the body once, as an
+    # traced 1180 tiles at LNC=2. `_ozs_loop` traces the body once, as an
     # `nl.fori_loop`, whose index is a runtime scalar; `_ozs_win` addresses
     # HBM with it. Every element's digits come from the same instructions on
     # the same bits either way, so the digits do not change.
