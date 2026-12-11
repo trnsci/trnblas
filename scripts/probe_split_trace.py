@@ -29,6 +29,20 @@ runs the kernel's Python against a recording stand-in for ``nki`` (Python
 ranges unroll, ``nl.fori_loop`` traces its body once) and reports
 ``ops=<instructions>`` instead of the MLIR size and times (no timing meaning;
 the CPU test of the loop structure).
+
+``--run N`` also launches the kernel on each specialization: one first call
+(``first_s``: trace, cache key and compile or NEFF load), then N timed calls
+on device-resident inputs (``run_ms``, the median, and ``ns_el`` per fp64
+element), and checks the digits against the host ``ozaki.split``
+(``digits=ok``). It launches at the process's LNC, so set
+``NEURON_LOGICAL_NC_CONFIG`` to ``--lnc``. Off the device, with
+``TRNBLAS_USE_SIMULATOR=1``, it runs under ``nki.simulate`` (digits only; the
+times mean nothing). For the run time before #162, run the same command with
+``--unrolled`` in a second process:
+
+    export NEURON_LOGICAL_NC_CONFIG=2 TRNBLAS_REQUIRE_NKI=1
+    python scripts/probe_split_trace.py --system alkane10 --run 20 --no-trace
+    python scripts/probe_split_trace.py --system alkane10 --run 20 --no-trace --unrolled
 """
 
 from __future__ import annotations
@@ -229,6 +243,53 @@ def _timed(fn):
     return out, f"{time.perf_counter() - t:.3f}"
 
 
+def _run_split(D, R: int, C: int, k: int, reps: int, seed: int = 0):
+    """(first-call s, median s of `reps` calls, digits == host split) of
+    `_ozaki_split_col_kernel` on a random (R, C) operand: inputs resident on
+    the device, or `nki.simulate` under TRNBLAS_USE_SIMULATOR."""
+    import numpy as np
+    import torch
+
+    from trnblas import ozaki
+
+    X = torch.randn(R, C, generator=torch.Generator().manual_seed(seed), dtype=torch.float64)
+    ref, e = ozaki.split(X, k, per="col", pad=(128, 128))
+    Cp = -(-C // 128) * 128
+    rc = torch.full((k, Cp), 1003.0, dtype=torch.float32)  # as `_oz_device_split` builds it
+    rc[0, :C] = torch.from_numpy((1003 + e).astype(np.float32))
+    bits = X.view(torch.int32)
+    kernel = D._ozaki_split_col_kernel
+    if D._use_simulator():
+
+        def launch():
+            out = D._oz_simulate(kernel, bits.numpy(), rc.numpy())
+            return torch.from_numpy(np.ascontiguousarray(out).view(np.int16)).view(torch.bfloat16)
+
+        def sync():
+            pass
+
+    else:
+        xw, rcd = D._to_device(bits)[0][0], D._to_device(rc)[0][0]
+
+        def launch():
+            return D._call_kernel(kernel, "ozaki_split_col", xw, rcd)
+
+        sync = D._device_synchronize
+
+    t = time.perf_counter()
+    out = launch()
+    sync()
+    first = time.perf_counter() - t
+    ok = bool(np.array_equal(out.cpu().float().numpy(), ref.float().numpy()))
+    times = []
+    for _ in range(reps):
+        t = time.perf_counter()
+        launch()
+        sync()
+        times.append(time.perf_counter() - t)
+    return first, float(np.median(times)), ok
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--system", choices=sorted(SYSTEMS), default="alkane10")
@@ -241,6 +302,8 @@ def main(argv=None) -> int:
     ap.add_argument("--target", default="trn2")
     ap.add_argument("--unrolled", action="store_true", help="the pre-#162 trace (Python loops)")
     ap.add_argument("--no-key", action="store_true", help="skip get_cache_key (trace only)")
+    ap.add_argument("--no-trace", action="store_true", help="skip the trace and key timing")
+    ap.add_argument("--run", type=int, default=0, metavar="N", help="launch, N timed calls")
     ap.add_argument("--list", action="store_true", help="only list the specializations")
     ap.add_argument("--stub", action="store_true", help="trace against a stand-in for nki")
     args = ap.parse_args(argv)
@@ -305,7 +368,8 @@ def main(argv=None) -> int:
             tot["tiles"] += tiles[0]
             tot["ops"] += _STUB["ops"]
             continue
-        else:
+        fields = []
+        if not args.no_trace:
             import numpy as np
             from nki.compiler.frontend import FrontendKind, source_to_mlir
             from nki.framework.compiled import StandaloneKernel
@@ -317,7 +381,7 @@ def main(argv=None) -> int:
                     kernel, xw, rcs, target=args.target, lnc=args.lnc, frontend=FrontendKind.TRACER
                 )
             )
-            size = f"ir_lines={str(res).count(chr(10)) if res is not None else -1}"
+            lines = str(res).count("\n") if res is not None else -1
             del res
             ntiles = tiles[0] if trace_s[0].isdigit() else -1
             key_s = "skipped"
@@ -325,19 +389,29 @@ def main(argv=None) -> int:
                 getattr(kernel.func, "_nki_compile_cache", {}).clear()  # a fresh process's miss
                 sk = kernel[args.lnc]._to_subclass(StandaloneKernel, target=args.target)
                 _, key_s = _timed(lambda sk=sk, xw=xw, rcs=rcs: sk.get_cache_key(xw, rcs))
-        print(
-            f"SPLIT_COL R={R} C={C} k={k} lnc={args.lnc} tiles={ntiles} {size} "
-            f"trace_s={trace_s} key_s={key_s}",
-            flush=True,
-        )
-        tot["tiles"] += max(ntiles, 0)
-        tot["trace"] += float(trace_s) if trace_s[0].isdigit() else 0.0
-        tot["key"] += float(key_s) if key_s[0].isdigit() else 0.0
+            fields += [f"tiles={ntiles}", f"ir_lines={lines}", f"trace_s={trace_s}"]
+            fields.append(f"key_s={key_s}")
+            tot["tiles"] += max(ntiles, 0)
+            tot["trace"] += float(trace_s) if trace_s[0].isdigit() else 0.0
+            tot["key"] += float(key_s) if key_s[0].isdigit() else 0.0
+        if args.run:
+            got, err = _timed(lambda R=R, C=C: _run_split(D, R, C, k, args.run))
+            if got is None:
+                fields.append(f"run={err}")
+            else:
+                first, med, ok = got
+                fields += [f"first_s={first:.3f}", f"run_ms={1e3 * med:.3f}"]
+                fields += [f"ns_el={1e9 * med / (R * C):.3f}", f"digits={'ok' if ok else 'DIFF'}"]
+                tot["run"] = tot.get("run", 0.0) + med
+                tot["bad"] = tot.get("bad", 0) + (not ok)
+        print(f"SPLIT_COL R={R} C={C} k={k} lnc={args.lnc} " + " ".join(fields), flush=True)
     what = (
         f"ops={tot['ops']}" if args.stub else f"trace_s={tot['trace']:.3f} key_s={tot['key']:.3f}"
     )
+    if "run" in tot:
+        what += f" run_ms={1e3 * tot['run']:.3f} digits_diff={tot['bad']}"
     print(f"TOTAL specializations={len(shapes)} tiles={tot['tiles']} {what}", flush=True)
-    return 0
+    return 1 if tot.get("bad") else 0
 
 
 if __name__ == "__main__":

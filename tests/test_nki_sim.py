@@ -356,6 +356,33 @@ class TestOzakiDeviceSplitSim:
         d_unrolled, _ = dispatch._oz_device_split(X, k, "col")
         assert torch.equal(d.view(torch.int16), d_unrolled.view(torch.int16))
 
+    @pytest.mark.parametrize("lnc", ["1", "2"])
+    def test_probe_split_trace_run(self, lnc):
+        """`scripts/probe_split_trace.py --run` (#162, the window probe) on a
+        small DF-SCF under the simulator: every split-col specialization's
+        digits are the host split's, and its trace has at most four tile
+        bodies per program."""
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        res = subprocess.run(
+            [sys.executable, str(root / "scripts" / "probe_split_trace.py")]
+            + ["--n", "40", "--naux", "30", "--nocc", "4", "--lnc", lnc, "--run", "1"],
+            cwd=root,
+            env=dict(os.environ, NEURON_LOGICAL_NC_CONFIG=lnc),
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+        rows = [x for x in res.stdout.splitlines() if x.startswith("SPLIT_COL")]
+        assert len(rows) == 6, res.stdout
+        for row in rows:
+            f = dict(x.split("=", 1) for x in row.split()[1:])
+            assert f["digits"] == "ok" and 1 <= int(f["tiles"]) <= 4 * int(lnc), row
+
     def test_nonfinite_and_subnormal_maximum(self):
         from trnblas.nki import dispatch
 

@@ -9,11 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `scripts/probe_split_trace.py` (#162): the split-col specializations of one
-  DF-SCF iteration, and per specialization the traced tile bodies, the MLIR
-  size, and the times of the trace and of the NEFF-cache key
-  (`CompileKernel.get_cache_key`). `--unrolled` reproduces the loops before
-  #162; `--stub` counts on any host, without nki.
+- `scripts/probe_split_trace.py` (#162), the window probe of the split-col
+  trace. It lists the split-col specializations of one DF-SCF iteration, and
+  for each it reports the traced tile bodies, the MLIR size, and the times of
+  the trace and of the NEFF-cache key (`CompileKernel.get_cache_key`).
+  `--run N` adds the kernel's first-call and warm run times on the device,
+  with a digit check against the host split. `--unrolled` reproduces the
+  loops before #162, and `--stub` counts on any host without nki.
 
 ### Changed
 
@@ -26,8 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   113 s of a 236 s fresh-process warm-up on Trn2. Its row and column tile
   loops are now rolled `nl.fori_loop`s that address HBM through runtime
   offsets, so a trace holds at most four tile bodies per program, 32 for the
-  same six. The specializations are unchanged (six per slice count at
-  alkane10, ten at alkane20). Every element gets the same instructions, so
+  same six. On an x86 CI runner (NKI 0.8.0), the six NEFF-cache keys take
+  0.75 s instead of 54.4 s, and alkane20's ten take 1.3 s, against 123 s for
+  their traces alone before. The specializations are unchanged (six per
+  slice count at alkane10, ten at alkane20). Every element gets the same instructions, so
   the digits do not change: under the simulator they are bitwise those of
   the unrolled loops. The rolled kernel's device run time is not measured
   yet.
