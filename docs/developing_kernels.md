@@ -9,7 +9,7 @@ for contributors designing / debugging them.
 | Mode | Trigger | When to use |
 |------|---------|-------------|
 | **PyTorch fallback** | `HAS_NKI = False` (non-Neuron host), or an `_nki_*_impl` exception gets caught | Laptops, GPUs, CI's ubuntu-latest — the default for anyone who doesn't have Neuron installed |
-| **NKI hardware, native** | `HAS_NKI = True` + TorchNeuron `torch_neuronx` (has `nki_op`) + a `neuron` device. Kernel runs as a `trnblas::` custom op on `device="neuron"` | Trn2/Trn3 on Neuron SDK 2.33+. Set `NKI_ENABLE_TRACE_CACHE=0` with an editable install. |
+| **NKI hardware, native** | `HAS_NKI = True` + TorchNeuron `torch_neuronx` (has `nki_op`) + a `neuron` device. Kernel runs as a `trnblas::` custom op on `device="neuron"` | Trn2/Trn3 on Neuron SDK 2.34+. Set `NKI_ENABLE_TRACE_CACHE=0` with an editable install. |
 | **NKI hardware, XLA** | `HAS_NKI = True` + `torch_xla` installed (and the native path unavailable). Kernel runs through `torch_xla` → NEFF compile → Trainium dispatch | Trn1; real perf numbers, final validation |
 | **NKI simulator** | `TRNBLAS_USE_SIMULATOR=1` + `HAS_NKI = True`. Kernel runs through `nki.simulate(kernel)(numpy_args)` on CPU | Fast correctness iteration during kernel design |
 
