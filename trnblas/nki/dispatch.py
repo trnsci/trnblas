@@ -21,6 +21,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from . import allocator
+
 try:
     import nki
     import nki.isa as nisa
@@ -789,32 +791,80 @@ def _simulate_bf16(kernel, *tensors: torch.Tensor) -> torch.Tensor:
 _OZ_RESIDENT_BYTES = 1 << 31
 
 
+# Launch blocks of a resident operand (#146). A device copy of one block,
+# `full[:, :, x0 : x0 + xb].contiguous()`, compiles a slice kernel keyed by
+# the block's offset x0: on Trn2 (window 9, trnsci#196) every 1024-column
+# block of a wide gemm_fp64 compiled the same copy again (183 copies of one
+# HLO module per slice count at n_ao 250, about 1-1.6 h of cold compile per
+# level at n_ao 490, and one NEFF load each in a new process). So the blocks
+# of the first block width are cut with one copy for all of them, into a
+# (nblocks, k, kb, xb) stack whose entries are contiguous views (an NKI
+# launch is keyed by shapes and dtypes, not offsets), and only a narrower
+# last block, at an offset fixed by the shape, takes a copy of its own.
+
+
+def _oz_tiles(blk: torch.Tensor, kmajor: bool, k0: int, kb: int, w: int, nt: int):
+    """The first nt blocks of width w of `blk` (K rows k0 .. k0 + kb - 1),
+    K-major, as one contiguous (nt, k, kb, w) tensor: one device copy."""
+    k = blk.shape[0]
+    if kmajor:  # (k, Kp, X)
+        v = blk[:, k0 : k0 + kb, : nt * w].reshape(k, kb, nt, w).permute(2, 0, 1, 3)
+    else:  # (k, X, Kp): transpose on the device (~500 GB/s)
+        v = blk[:, : nt * w, k0 : k0 + kb].reshape(k, nt, w, kb).permute(1, 0, 3, 2)
+    return v.contiguous()
+
+
+def _oz_slice(blk: torch.Tensor, kmajor: bool, k0: int, kb: int, x0: int, xb: int):
+    """One K-major (k, kb, xb) block of `blk`: a view when it is all of a
+    K-major `blk`, else one device copy."""
+    if kmajor:
+        if (k0, kb, x0, xb) == (0, blk.shape[1], 0, blk.shape[2]):
+            return blk
+        return blk[:, k0 : k0 + kb, x0 : x0 + xb].contiguous()
+    return blk[:, x0 : x0 + xb, k0 : k0 + kb].transpose(1, 2).contiguous()
+
+
 def _oz_device_block(dg, cache: dict, key: str, kk, xx) -> torch.Tensor:
-    """K-major device slices (k, kb, xb) of one operand's launch block."""
+    """K-major device slices (k, kb, xb) of one operand's launch block.
+
+    A resident operand is uploaded once (`cache[key]`). The first block
+    asked for at x0 = 0 (narrower than the operand) sets the block width w
+    of its K block: all of that K block's whole w-blocks are cut by one copy
+    (`_oz_tiles`), and every later block of width w at a multiple of w is a
+    view into it. Any other block (the narrower last one) is one copy,
+    cached. So a call compiles at most two block copies per operand and K
+    block, not one per block (#146)."""
     (k0, kb), (x0, xb) = kk, xx
-    ck = (key, k0, kb, x0, xb)
-    if ck in cache:
-        return cache[ck]
     full = dg.d
-    if full.numel() * full.element_size() < _OZ_RESIDENT_BYTES:
-        if key not in cache:
-            cache[key] = _to_device(full.contiguous())[0][0]
-        blk = cache[key]
-        whole = (k0, kb, x0, xb) == (0, dg.kp, 0, dg.xp)
-        if dg.kmajor:
-            v = blk if whole else blk[:, k0 : k0 + kb, x0 : x0 + xb].contiguous()
-        else:  # (k, X, Kp) slices: transpose on the device (~500 GB/s)
-            v = blk[:, x0 : x0 + xb, k0 : k0 + kb].transpose(1, 2).contiguous()
-    else:
+    if full.numel() * full.element_size() >= _OZ_RESIDENT_BYTES:
+        ck = (key, k0, kb, x0, xb)
+        if ck in cache:
+            return cache[ck]
         host = dg.block(k0, k0 + kb, x0, x0 + xb).contiguous()
         v = _to_device(host)[0][0]
         if not dg.kmajor:
             v = v.transpose(1, 2).contiguous()
-    if key == "a":  # A blocks are used for one row of N blocks, then dropped
-        for old in [c for c in cache if isinstance(c, tuple) and c[0] == "a"]:
-            del cache[old]
-    cache[ck] = v
-    return v
+        if key == "a":  # A blocks are used for one row of N blocks, then dropped
+            for old in [c for c in cache if isinstance(c, tuple) and c[0] == "a"]:
+                del cache[old]
+        cache[ck] = v
+        return v
+    if key not in cache:
+        cache[key] = _to_device(full.contiguous())[0][0]
+    blk = cache[key]
+    tk = (key, "tiles", k0, kb)
+    if tk not in cache and x0 == 0 and xb < dg.xp:
+        # A's blocks cover its padded rows (`ozaki.plan`), B's its N columns
+        ext = dg.xp if key == "a" else min(dg.xp, len(dg.e))
+        cache[tk] = (xb, _oz_tiles(blk, dg.kmajor, k0, kb, xb, max(1, ext // xb)))
+    if tk in cache:
+        w, tiles = cache[tk]
+        if xb == w and x0 % w == 0 and x0 // w < tiles.shape[0]:
+            return tiles[x0 // w]
+    ck = (key, k0, kb, x0, xb)
+    if ck not in cache:
+        cache[ck] = _oz_slice(blk, dg.kmajor, k0, kb, x0, xb)
+    return cache[ck]
 
 
 def _ozaki_launcher(keep_on_device: bool = False):
@@ -969,32 +1019,64 @@ def _ozaki_split_ab(device_split: bool):
 # the normal float64 range) are recombined on the host, as are products
 # with several K blocks. TRNBLAS_OZAKI_DEVICE_COMBINE=0 keeps the host
 # combine.
+#
+# A combine launch that fails (compile or run) raises under
+# TRNBLAS_REQUIRE_NKI, as every kernel fallback does, and under
+# TRNBLAS_OZAKI_DEVICE_COMBINE=require (the narrower switch, for device
+# validation). Otherwise the band is combined on the host, with the same
+# bits, and one NkiFallbackWarning, and the band shape is remembered, so
+# later calls do not try that compile again (#146: through 0.16.0 every call
+# recompiled the failing kernel).
 
-_OZ_DEVICE_COMBINE = os.environ.get("TRNBLAS_OZAKI_DEVICE_COMBINE", "1").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
+
+def _oz_combine_setting(value: str) -> tuple[bool, bool]:
+    """(device combine on, failures raise) for a TRNBLAS_OZAKI_DEVICE_COMBINE value."""
+    v = value.strip().lower()
+    return v not in ("0", "false", "no", "off"), v in ("require", "strict")
+
+
+_OZ_DEVICE_COMBINE, _OZ_COMBINE_STRICT = _oz_combine_setting(
+    os.environ.get("TRNBLAS_OZAKI_DEVICE_COMBINE", "1")
 )
+# (Rp, column-block widths, combine width) of bands whose device combine failed
+_oz_combine_failed: set = set()
 
 
 def _oz_device_combine(hilo, ea, eb, slices, rows, N, out=None):
     """`ozaki.run`'s `device_combine`: `fp64_kernels.combine_bits_device`
-    (under the simulator, on host (hi, lo) through `nki.simulate`). If the
-    combine kernel fails, the band is combined on the host (same bits),
-    unless TRNBLAS_REQUIRE_NKI."""
+    (under the simulator, on host (hi, lo) through `nki.simulate`). `hilo` is
+    the band's list of (hi, lo) column blocks (or one tensor). If the combine
+    fails, it raises under TRNBLAS_REQUIRE_NKI or
+    TRNBLAS_OZAKI_DEVICE_COMBINE=require; otherwise the band is combined on
+    the host (same bits) with a warning, and bands of that shape skip the
+    device combine from then on."""
     from .. import ozaki
     from . import fp64_kernels
 
-    try:
-        return fp64_kernels.combine_bits_device(
-            hilo, ea, eb, slices, rows, N, simulate=_use_simulator(), out=out
-        )
-    except Exception as exc:
-        if _REQUIRE_NKI:
-            raise
-        _warn_fallback(exc, "gemm_fp64 device combine failed — combining on the host")
-        return ozaki.combine(hilo.detach().to("cpu"), ea, eb, slices, rows, N)
+    parts = list(hilo) if isinstance(hilo, (list, tuple)) else [hilo]
+    key = (parts[0].shape[1], tuple(int(p.shape[2]) for p in parts), fp64_kernels.combine_cols())
+    strict = _REQUIRE_NKI or _OZ_COMBINE_STRICT
+    if strict or key not in _oz_combine_failed:
+        try:
+            return fp64_kernels.combine_bits_device(
+                parts, ea, eb, slices, rows, N, simulate=_use_simulator(), out=out
+            )
+        except Exception as exc:
+            if strict:
+                if _OZ_COMBINE_STRICT:  # nki_gemm_fp64 re-raises it, not falling back
+                    exc._trnblas_combine_required = True
+                raise
+            _oz_combine_failed.add(key)
+            lines = str(exc).splitlines()
+            warnings.warn(
+                "gemm_fp64 device combine failed — combining bands of "
+                f"{key[0]} x {N} on the host (same bits; set TRNBLAS_REQUIRE_NKI=1 "
+                "or TRNBLAS_OZAKI_DEVICE_COMBINE=require to re-raise). First error: "
+                f"{type(exc).__name__}: {(lines[0] if lines else '')[:200]}",
+                NkiFallbackWarning,
+                stacklevel=3,
+            )
+    return ozaki.combine(fp64_kernels._host_cat(parts), ea, eb, slices, rows, N)
 
 
 def nki_gemm_fp64(A: torch.Tensor, B: torch.Tensor, slices: int) -> torch.Tensor:
@@ -1025,7 +1107,7 @@ def nki_gemm_fp64(A: torch.Tensor, B: torch.Tensor, slices: int) -> torch.Tensor
     except _OzNonFinite:
         return torch.matmul(A, B)
     except Exception as exc:
-        if _REQUIRE_NKI:
+        if _REQUIRE_NKI or getattr(exc, "_trnblas_combine_required", False):
             raise
         _warn_fallback(exc, "Ozaki fp64 GEMM kernel failed — falling back to host fp64")
         return torch.matmul(A, B)
@@ -2233,11 +2315,21 @@ def _call_kernel(kernel, op_name: str, *device_tensors: torch.Tensor) -> torch.T
     _check_kernel_operands(op_name, *device_tensors)
     if _get_dispatch_path() == "native":
         if _eager_call_ok(device_tensors):
-            handle = _eager_handle(kernel)
-            if handle is not None:
-                return handle(*device_tensors)
+            # under this kernel's allocator (#148); the custom op applies it too
+            out = allocator.launch(kernel, _eager_launch, *device_tensors)
+            if out is not _NO_HANDLE:
+                return out
         return _get_native_ops()[op_name](*device_tensors)
     return kernel(*device_tensors)
+
+
+_NO_HANDLE = object()
+
+
+def _eager_launch(kernel, *device_tensors: torch.Tensor):
+    """`kernel` on its cached eager handle, or `_NO_HANDLE` without one."""
+    handle = _eager_handle(kernel)
+    return _NO_HANDLE if handle is None else handle(*device_tensors)
 
 
 def _launch(kernel, op_name: str, *tensors: torch.Tensor) -> torch.Tensor:

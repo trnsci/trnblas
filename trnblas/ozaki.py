@@ -535,8 +535,9 @@ def run(
 
     `device_combine` (optional; the device route passes
     `fp64_kernels.combine_bits_device`, #125) replaces `combine` with the
-    same bits, band by band of output rows (`_run_bands`). Products with
-    several K blocks, or a band too large for one launch, keep `combine`."""
+    same bits, band by band of output rows (`_run_bands`; it gets each
+    band's (hi, lo) as the list of its N blocks). Products with several K
+    blocks, or a band too large for one launch, keep `combine`."""
     k = check_slices(slices)
     M, K = A.shape
     N = B.shape[1]
@@ -588,10 +589,11 @@ def bands_fit(mbs: list, kbs: list, N: int, limit: int = BLOCK_BYTES) -> bool:
 def _run_bands(da, db, k, M, N, mbs, nbs, kk, launch, device_combine, empty):
     """`run`'s loop with the combine on the device (#125), for one K block.
 
-    Each band of output rows m0 .. m0 + mb - 1 launches its N blocks, joins
-    their (hi, lo) along N where they are (on the device), and
-    `device_combine(hilo, ea, eb, k, mr, N, out=...)` writes the band's
-    float64 words into rows m0 .. m0 + mb + 127 of an int32
+    Each band of output rows m0 .. m0 + mb - 1 launches its N blocks, and
+    `device_combine(parts, ea, eb, k, mr, N, out=...)` takes their (hi, lo)
+    blocks where they are (on the device; the list of column blocks, in
+    order, which it combines in launches of bounded width, #146) and writes
+    the band's float64 words into rows m0 .. m0 + mb + 127 of an int32
     (Mp + 128, 2 N) buffer: the first mr rows of the band are the result
     rows in place, the rest (padding and the band's 128 flag rows) are
     overwritten by the next band. Bands run in order, so the result is
@@ -604,9 +606,8 @@ def _run_bands(da, db, k, M, N, mbs, nbs, kk, launch, device_combine, empty):
         if mr <= 0:
             continue
         parts = [launch(da, db, (m0, mb), kk, nn) for nn in nbs]
-        hilo = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
         dest = words[m0 : m0 + mb + TILE_K]
-        got = device_combine(hilo, da.e[m0 : m0 + mr], db.e[:N], k, mr, N, out=dest)
+        got = device_combine(parts, da.e[m0 : m0 + mr], db.e[:N], k, mr, N, out=dest)
         rows = dest[:mr].view(torch.float64)
         if got.data_ptr() != rows.data_ptr():
             rows.copy_(got)

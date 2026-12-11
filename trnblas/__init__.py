@@ -9,7 +9,7 @@ Target workloads: DF-MP2 tensor contractions, Fock matrix builds,
 Cholesky-based density fitting, and general scientific linear algebra.
 """
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
 # fp64-class vector arithmetic (float-float and exact integer paths)
 from . import fp64
@@ -26,9 +26,12 @@ from .level3 import batched_gemm, gemm, gemm_fp64, metric_inv_half, symm, syrk, 
 # Backend control
 from .nki import (
     HAS_NKI,
+    get_allocator,
     get_autotune,
     get_backend,
     get_cores,
+    reset_allocator,
+    set_allocator,
     set_autotune,
     set_backend,
     set_cores,
@@ -66,4 +69,7 @@ __all__ = [
     "get_backend",
     "set_cores",
     "get_cores",
+    "set_allocator",
+    "get_allocator",
+    "reset_allocator",
 ]
