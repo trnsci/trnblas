@@ -321,6 +321,41 @@ class TestOzakiDeviceSplitSim:
         assert np.array_equal(d.float().numpy(), ref.float().numpy())
         assert np.array_equal(e, e_ref)
 
+    @pytest.mark.parametrize("lnc", ["1", "2"])
+    @pytest.mark.parametrize(
+        "kind,shape,k",
+        [
+            ("normal", (300, 1700), 6),  # both loops rolled: 3 column tiles + tail, 2 row + tail
+            ("bits", (130, 1600), 5),  # one full row tile: the column loop alone
+            ("wide", (520, 600), 4),  # one full column tile + tail: the row loop alone
+            ("normal", (700, 241), 8),  # one column tile: the programs split the rows
+        ],
+    )
+    def test_split_col_rolled_loops(self, kind, shape, k, lnc, monkeypatch):
+        """#162: the rolled tile loops of `_ozaki_split_col_kernel` (both,
+        each alone, and the LNC=2 row split, whose second program starts at a
+        nonzero row tile) give `ozaki.split`'s digits, and the same bits as
+        the loops unrolled at static offsets (the kernel before #162)."""
+        import numpy as np
+
+        from trnblas import ozaki
+        from trnblas.nki import dispatch
+
+        monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+        X = torch.from_numpy(self._data(kind, shape, "col", k))
+        d, e = dispatch._oz_device_split(X, k, "col")
+        ref, e_ref = ozaki.split(X, k, per="col", pad=(128, 128))
+        assert np.array_equal(d.float().numpy(), ref.float().numpy())
+        assert np.array_equal(e, e_ref)
+
+        def python_loop(lower, upper, body, step=1, unroll=None):
+            for i in range(lower, upper, step):
+                body(i)
+
+        monkeypatch.setattr(dispatch.nl, "fori_loop", python_loop)
+        d_unrolled, _ = dispatch._oz_device_split(X, k, "col")
+        assert torch.equal(d.view(torch.int16), d_unrolled.view(torch.int16))
+
     def test_nonfinite_and_subnormal_maximum(self):
         from trnblas.nki import dispatch
 

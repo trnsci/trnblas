@@ -4156,14 +4156,53 @@ if HAS_NKI:
     _OZS_CW = 512  # fp64 columns per tile
     _OZS_EW = 2048  # fp64 columns per tile of the exponent pass
 
+    # Rolled tile loops (#162). NKI 0.8's `nl.affine_range` and
+    # `nl.sequential_range` are Python ranges: the trace repeats the ~200
+    # instructions of a tile for every tile, and so does the allocation pass
+    # behind each NEFF-cache key, once per process and specialization. A
+    # `_ozaki_split_col_kernel` of a DF-SCF exchange operand (250 x 301500)
+    # traced 1180 tiles. `_ozs_loop` traces the body once, as an
+    # `nl.fori_loop`, whose index is a runtime scalar; `_ozs_win` addresses
+    # HBM with it. Every element's digits come from the same instructions on
+    # the same bits either way, so the digits do not change.
+
+    def _ozs_loop(n, body):
+        """body(i) for i in range(n), traced once: a rolled `nl.fori_loop`
+        for two or more trips, a plain call with i = 0 (static offsets, the
+        same trace as before) for one."""
+        if n == 1:
+            body(0)
+        elif n > 1:
+            nl.fori_loop(0, n, body, unroll=False)
+
+    def _ozs_win(t, r0, n, c0, w, s=None):
+        """t[r0 : r0 + n, c0 : c0 + w] of a 2-D HBM tensor, or t[s, ...] of a
+        3-D one. r0 and c0 are ints or rolled-loop scalars. An access takes
+        one runtime index, so with two the window is one linear element
+        offset, r0 * t.shape[-1] + c0 (below 2^31: operands of the device
+        split stay under `_OZ_RESIDENT_BYTES`)."""
+        rd, cd = not isinstance(r0, int), not isinstance(c0, int)
+        if rd and cd:
+            X = t.shape[-1]
+            return t.ap(
+                pattern=[[X, n], [1, w]],
+                offset=0 if s is None else s * t.shape[-2] * X,
+                scalar_offset=r0 * X + c0,
+                indirect_dim=len(t.shape) - 1,
+            )
+        rs = nl.ds(r0, n) if rd else slice(r0, r0 + n)
+        cs = nl.ds(c0, w) if cd else slice(c0, c0 + w)
+        return t[rs, cs] if s is None else t[s, rs, cs]
+
     def _ozs_tile(xw, r0, n, c0, cw, W):
         """(128, 2 W) uint32 bits of rows r0 .. r0 + n - 1 and fp64 columns
-        c0 .. c0 + cw - 1 of `xw`; rows from n and columns from cw are zero."""
+        c0 .. c0 + cw - 1 of `xw`; rows from n and columns from cw are zero.
+        r0 and c0 may be rolled-loop scalars (`_ozs_win`)."""
         if n == 128 and cw == W:
-            return nl.load(xw[r0 : r0 + 128, 2 * c0 : 2 * c0 + 2 * W]).view(nl.uint32)
+            return nl.load(_ozs_win(xw, r0, 128, 2 * c0, 2 * W)).view(nl.uint32)
         t = nl.ndarray((128, 2 * W), dtype=nl.int32, buffer=nl.sbuf)
         nisa.memset(dst=t, value=0)
-        part = nl.load(xw[r0 : r0 + n, 2 * c0 : 2 * c0 + 2 * cw])
+        part = nl.load(_ozs_win(xw, r0, n, 2 * c0, 2 * cw))
         nisa.tensor_copy(dst=t[0:n, 0 : 2 * cw], src=part)
         return t.view(nl.uint32)
 
@@ -4230,7 +4269,7 @@ if HAS_NKI:
     def _ozs_split_tile(t, rc, out, r0, c0, ws, k, W):
         """Digits of one (128, W) tile of fp64 bits `t` into
         out[:, r0 : r0 + 128, c0 : c0 + ws]; `rc` = 1003 + e, (128, 1) per
-        row or (128, W) per column."""
+        row or (128, W) per column. r0 and c0 may be rolled-loop scalars."""
         f, u = _ozs_f, _ozs_u
         lo = t[:, 0 : 2 * W : 2]
         hi = t[:, 1 : 2 * W : 2]
@@ -4435,7 +4474,7 @@ if HAS_NKI:
                 nisa.tensor_tensor(dst=d, data1=dd, data2=sg, op=nl.multiply)
             else:
                 nisa.tensor_tensor(dst=d, data1=Rr[0], data2=sg, op=nl.multiply)
-            nl.store(out[s, r0 : r0 + 128, c0 : c0 + ws], value=d[:, 0:ws])
+            nl.store(_ozs_win(out, r0, 128, c0, ws, s), value=d[:, 0:ws])
 
     def _ozs_split_rows(xw, rcs, out, r0, n, k):
         """All column tiles of the 128-row tile from r0 (n real rows)."""
@@ -4527,16 +4566,20 @@ if HAS_NKI:
 
     def _ozs_split_cols(xw, rcs, out, c0, cw, ws, k, W, rows):
         """The W-column tile from c0 (cw real columns, ws stored), for the row
-        tiles `rows` = (first row, full tiles, tail start, tail rows)."""
+        tiles `rows` = (first row, full tiles, tail start, tail rows): the
+        full row tiles in one rolled loop, then the partial one. c0 may be a
+        rolled-loop scalar."""
         r0, RTn, rt, tail = rows
         rc = nl.ndarray((128, W), dtype=nl.float32, buffer=nl.sbuf)
         if ws < W:
             nisa.memset(dst=rc, value=1003.0)
-        nisa.dma_copy(dst=rc[:, 0:ws], src=rcs[0:1, c0 : c0 + ws].broadcast(0, 128))
-        if RTn:
-            for r in nl.affine_range(RTn):
-                rr = r0 + r * 128
-                _ozs_split_tile(_ozs_tile(xw, rr, 128, c0, cw, W), rc, out, rr, c0, ws, k, W)
+        nisa.dma_copy(dst=rc[:, 0:ws], src=_ozs_win(rcs, 0, 1, c0, ws).broadcast(0, 128))
+
+        def row_tile(r):
+            rr = r * 128 if r0 == 0 else r0 + r * 128
+            _ozs_split_tile(_ozs_tile(xw, rr, 128, c0, cw, W), rc, out, rr, c0, ws, k, W)
+
+        _ozs_loop(RTn, row_tile)
         if tail:
             _ozs_split_tile(_ozs_tile(xw, rt, tail, c0, cw, W), rc, out, rt, c0, ws, k, W)
 
@@ -4547,7 +4590,12 @@ if HAS_NKI:
         are K-major as the GEMM kernel takes them). `rcs` (k, Cp) fp32 holds
         1003 + e_j in row 0 (padding columns any moderate value). At LNC=2
         the programs split the column tiles, or the row tiles when there is
-        only one column tile."""
+        only one column tile.
+
+        The full column tiles and, in each, the full row tiles are rolled
+        loops (#162), so a trace holds at most four tile bodies per program
+        (full or partial rows, full or partial columns) whatever the operand
+        size; the digits are those of the unrolled loops."""
         R = xw.shape[0]
         C = xw.shape[1] // 2
         k = rcs.shape[0]
@@ -4561,9 +4609,12 @@ if HAS_NKI:
         RT = R // 128
         rows = (0, RT, RT * 128, R - RT * 128)
         c0, NCT, ct, tail = _ozs_range(C, W)
-        if NCT:
-            for c in nl.affine_range(NCT):
-                _ozs_split_cols(xw, rcs, out, c0 + c * W, W, W, k, W, rows)
+
+        def col_tile(c):
+            cc = c * W if c0 == 0 else c0 + c * W
+            _ozs_split_cols(xw, rcs, out, cc, W, W, k, W, rows)
+
+        _ozs_loop(NCT, col_tile)
         if tail:
             _ozs_split_cols(xw, rcs, out, ct, tail, Cp - ct, k, W, rows)
         return out

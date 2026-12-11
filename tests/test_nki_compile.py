@@ -170,6 +170,17 @@ _KERNELS = {
         lambda d: d._ozaki_split_col_kernel,
         lambda: (_i32(8400, 2 * 241), _f32(8, 256)),
     ),
+    # Rolled tile loops (#162): both loops (3 column tiles + tail, 2 row
+    # tiles + tail: one linear runtime offset; at LNC=2 the second program's
+    # columns start at 512), and the column loop alone (one full row tile).
+    "ozaki_split_col_2d": (
+        lambda d: d._ozaki_split_col_kernel,
+        lambda: (_i32(300, 2 * 1700), _f32(6, 1792)),
+    ),
+    "ozaki_split_col_one_row": (
+        lambda d: d._ozaki_split_col_kernel,
+        lambda: (_i32(130, 2 * 1600), _f32(5, 1664)),
+    ),
     # Ozaki II prototype (#132): every family; K over several groups plus a
     # remainder, an odd M-tile count, an N tail; two M tiles (column split);
     # one tile. The CRT at 16 / 14 / 12 moduli with an N tail, and tiny.
@@ -238,6 +249,8 @@ _LNC2 = {
     "ozaki_split_tiny",
     "ozaki_split_col",
     "ozaki_split_col_narrow",
+    "ozaki_split_col_2d",
+    "ozaki_split_col_one_row",
     *(k for k in _KERNELS if k.startswith("ozaki2_")),
 }
 
@@ -278,6 +291,32 @@ def test_lnc_split_kernel_verifies_at_lnc1(kernel_id):
     source_to_mlir(
         get_kernel(dispatch), *make_inputs(), target="trn2", lnc=1, frontend=FrontendKind.TRACER
     ).verify()
+
+
+@pytest.mark.parametrize("lnc", [1, 2])
+def test_ozaki_split_col_trace_is_size_independent(lnc):
+    """#162: the split-col trace does not grow with the operand. (300, 1700)
+    and (1300, 13000) have the same tile structure (full and partial row and
+    column tiles, at least two full ones of each per program), and the second
+    has 20x the tiles; NKI 0.8 unrolls `nl.affine_range`, so with Python-range
+    loops its trace would be ~20x larger. With the rolled loops the two
+    traces are the same size, within 5%."""
+    from trnblas.nki import dispatch
+
+    def lines(R, C):
+        res = source_to_mlir(
+            dispatch._ozaki_split_col_kernel,
+            _i32(R, 2 * C),
+            _f32(6, -(-C // 128) * 128),
+            target="trn2",
+            lnc=lnc,
+            frontend=FrontendKind.TRACER,
+        )
+        res.verify()
+        return str(res).count("\n")
+
+    small, big = lines(300, 1700), lines(1300, 13000)
+    assert big <= 1.05 * small, (small, big)
 
 
 def test_every_kernel_is_covered():
