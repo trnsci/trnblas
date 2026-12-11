@@ -103,13 +103,8 @@ def conformance_backend(request):
 DEVICE_KNOWN = {
     "complex128-fp32": (
         "trnsci/trnblas#130",
-        "device complex128 computes at fp32 precision (fp64 tolerance), and complex "
-        "mv / triu / tril / right-side solve_triangular are unsupported on device",
-    ),
-    "complex64-unsupported": (
-        "trnsci/trnblas#127",
-        "complex aten.mv / triu / tril and right-side solve_triangular are unsupported "
-        "on the neuron device, even when the output is empty",
+        "device complex128 computes at fp32 precision, so a non-empty inexact output "
+        "misses the fp64 tolerance",
     ),
     "fp64-tolerance-syrk": (
         "trnsci/trnblas#100",
@@ -121,34 +116,11 @@ DEVICE_KNOWN = {
     ),
 }
 
-# The rules below match the device runs case for case (trnsci/trnsci#35,
-# windows 6 and 7: the same 2022 failures, NEW 0, XPASS 0).
-
-
-def _complex_unsupported(name, p):
-    """The case reaches complex aten mv / triu / tril, or a right-side
-    solve_triangular, with a non-empty operand. That fails on device for
-    complex64 and complex128 alike, even when the output is empty (the square
-    A of a symm / trmm / trsm with m == 0 or n == 0 is still triangularised).
-    gemm / ger / axpy / scal / dot / nrm2 / asum / iamax and left-side trsm
-    (the blocked path) compute complex64 correctly."""
-    if name == "test_gemv":
-        return 0 not in p["mn"]
-    if name in ("test_symv", "test_trmv"):
-        return p["n"] > 0
-    if name == "test_symm":
-        m, n = p["mn"]
-        return (m if CANON_SIDE[p["side"]] == "left" else n) > 0
-    if name == "test_triangular":
-        m, n = p["mn"]
-        side = p["flags"][0]
-        na = m if side == "left" else n
-        if p["op"] == "trsm":
-            return side == "right" and na > 0
-        return na > 0
-    if name == "test_syrk":  # beta * C reads the uplo triangle of C (triu / tril)
-        return p["Ckind"] == "symmetric" and p["nk"][0] > 0
-    return False
+# The rules below match the device runs case for case. Window 10.5 (Neuron
+# SDK 2.34, the suite's floor since trnsci/trnsci#205): 1070 xfailed, NEW 0,
+# XPASS 0. On SDK 2.34 complex aten mv / triu / tril and right-side
+# solve_triangular work on the device, so complex64 is no longer a category
+# (trnsci/trnblas#127, #157). Complex128 still computes at fp32 precision.
 
 
 def _complex128_inexact(name, p):
@@ -172,6 +144,16 @@ def _complex128_inexact(name, p):
     if name == "test_syrk":  # the output is n x n for either trans
         n, k = p["nk"]
         return n > 0 and (k > 0 or p["Ckind"] == "symmetric")
+    if name in ("test_symv", "test_trmv"):
+        return p["n"] > 0
+    if name == "test_symm":
+        m, n = p["mn"]
+        return m > 0 and n > 0
+    if name == "test_triangular":
+        m, n = p["mn"]
+        if p["op"] == "trsm" and p["flags"][0] == "left":
+            return False
+        return m > 0 and n > 0
     return False
 
 
@@ -186,10 +168,7 @@ def _device_known_category(node):
         name == "test_batched_layouts" and p.get("kind") == "stride0"
     ):
         return "stride0-harness"
-    dtype = p.get("dtype")
-    if dtype == C64:
-        return "complex64-unsupported" if _complex_unsupported(name, p) else None
-    if dtype == C128 and (_complex_unsupported(name, p) or _complex128_inexact(name, p)):
+    if p.get("dtype") == C128 and _complex128_inexact(name, p):
         return "complex128-fp32"
     return None
 

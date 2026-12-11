@@ -20,7 +20,7 @@ def node(name, **params):
 C64, C128, F32, F64 = torch.complex64, torch.complex128, torch.float32, torch.float64
 
 
-U64, U128 = "complex64-unsupported", "complex128-fp32"
+U128 = "complex128-fp32"
 
 
 @pytest.mark.parametrize(
@@ -34,9 +34,10 @@ U64, U128 = "complex64-unsupported", "complex128-fp32"
         (node("test_gemm", mkn=(4, 0, 5), bc="beta0_C_nan", dtype=C128), None),
         (node("test_gemm", mkn=(4, 0, 5), bc="beta0.5", dtype=C128), U128),
         (node("test_gemm", mkn=(1, 1, 1), bc="beta1", dtype=C64), None),
-        # gemv: complex mv needs both dimensions; with an empty inner
+        # gemv: complex64 is exact enough on SDK 2.34; with an empty inner
         # dimension only complex128 beta * y misses the tolerance.
-        (node("test_gemv", mn=(127, 129), trans=False, by="beta0", dtype=C64), U64),
+        (node("test_gemv", mn=(127, 129), trans=False, by="beta0", dtype=C64), None),
+        (node("test_gemv", mn=(127, 129), trans=False, by="beta0", dtype=C128), U128),
         (node("test_gemv", mn=(4, 0), trans=False, by="beta0.5", dtype=C64), None),
         (node("test_gemv", mn=(4, 0), trans=False, by="beta0.5", dtype=C128), U128),
         (node("test_gemv", mn=(4, 0), trans="N", by="beta0", dtype=C128), None),
@@ -53,23 +54,29 @@ U64, U128 = "complex64-unsupported", "complex128-fp32"
         (node("test_iamax", lay="contig", n=129, dtype=C128), None),
         (node("test_asum_complex_blas", dtype=C64), None),
         (node("test_iamax_complex_blas", dtype=C128), None),
-        # symm / trmm triangularise the square A even when the output is empty.
-        (node("test_symm", mn=(0, 3), side="right", uplo="upper", bc="beta0", dtype=C64), U64),
+        # symm / trmm: complex triu / tril work on SDK 2.34, so an empty
+        # output passes; a non-empty complex128 output misses the tolerance.
+        (node("test_symm", mn=(0, 3), side="right", uplo="upper", bc="beta0", dtype=C64), None),
         (node("test_symm", mn=(0, 3), side="L", uplo="l", bc="beta0", dtype=C128), None),
-        (node("test_symm", mn=(3, 0), side="left", uplo="U", bc="beta0", dtype=C128), U128),
-        (node("test_symm", mn=(3, 0), side="r", uplo="lower", bc="beta0", dtype=C64), None),
-        (node("test_triangular", op="trmm", mn=(3, 0), flags=("left",), dtype=C64), U64),
-        (node("test_triangular", op="trmm", mn=(3, 0), flags=("right",), dtype=C64), None),
-        # trsm: the left-side blocked path computes complex correctly; the
-        # right side goes through device solve_triangular.
+        (node("test_symm", mn=(0, 3), side="right", uplo="upper", bc="beta0", dtype=C128), None),
+        (node("test_symm", mn=(3, 0), side="left", uplo="U", bc="beta0", dtype=C128), None),
+        (node("test_symm", mn=(3, 3), side="left", uplo="U", bc="beta0.5", dtype=C128), U128),
+        (node("test_symm", mn=(3, 3), side="left", uplo="U", bc="beta0.5", dtype=C64), None),
+        (node("test_triangular", op="trmm", mn=(3, 0), flags=("left",), dtype=C64), None),
+        (node("test_triangular", op="trmm", mn=(3, 0), flags=("left",), dtype=C128), None),
+        (node("test_triangular", op="trmm", mn=(127, 3), flags=("left",), dtype=C128), U128),
+        # trsm: the left-side blocked path computes complex128 at fp64
+        # tolerance; the right side goes through device solve_triangular.
         (node("test_triangular", op="trsm", mn=(127, 3), flags=("left",), dtype=C64), None),
         (node("test_triangular", op="trsm", mn=(127, 3), flags=("left",), dtype=C128), None),
-        (node("test_triangular", op="trsm", mn=(127, 3), flags=("right",), dtype=C64), U64),
-        (node("test_triangular", op="trsm", mn=(0, 3), flags=("right",), dtype=C128), U128),
+        (node("test_triangular", op="trsm", mn=(127, 3), flags=("right",), dtype=C64), None),
+        (node("test_triangular", op="trsm", mn=(127, 3), flags=("right",), dtype=C128), U128),
+        (node("test_triangular", op="trsm", mn=(0, 3), flags=("right",), dtype=C128), None),
         (node("test_triangular", op="trsm", mn=(3, 0), flags=("left",), dtype=C64), None),
         (node("test_triangular", op="trmm", mn=(127, 3), flags=("left",), dtype=F32), None),
         (node("test_triangular", op="trmm", mn=(127, 3), flags=("left",), dtype=F64), None),
-        (node("test_symv", n=1, dtype=C64), U64),
+        (node("test_symv", n=1, dtype=C64), None),
+        (node("test_symv", n=1, dtype=C128), U128),
         (node("test_symv", n=0, dtype=C128), None),
         (node("test_trmv", n=129, dtype=C128), U128),
         (node("test_ger", mn=(1, 1), dtype=C64), None),
@@ -77,11 +84,10 @@ U64, U128 = "complex64-unsupported", "complex128-fp32"
         (node("test_ger", mn=(4, 0), dtype=C128), None),
         (node("test_batched", case="3d", dtype=C128), U128),
         (node("test_batched", case="batch0", dtype=C128), None),
-        # syrk: the output is n x n for either trans; beta * C reads one
-        # triangle of C (complex triu / tril).
+        # syrk: the output is n x n for either trans.
         (node("test_syrk", nk=(0, 3), trans=True, Ckind="none", dtype=C128), None),
         (node("test_syrk", nk=(3, 0), trans=True, Ckind="none", dtype=C128), None),
-        (node("test_syrk", nk=(3, 0), trans=False, Ckind="symmetric", dtype=C64), U64),
+        (node("test_syrk", nk=(3, 0), trans=False, Ckind="symmetric", dtype=C64), None),
         (node("test_syrk", nk=(3, 0), trans="T", Ckind="symmetric", dtype=C128), U128),
         (node("test_syrk", nk=(127, 3), trans="N", Ckind="none", dtype=C64), None),
         (node("test_syrk", nk=(127, 3), trans="N", Ckind="none", dtype=C128), U128),
@@ -107,9 +113,9 @@ def test_every_category_has_an_issue():
 
 
 def test_summary_categories():
-    issue, what = tc.DEVICE_KNOWN["complex64-unsupported"]
-    reason = f"[device-known:complex64-unsupported] {issue}: {what}"
-    assert conftest._expect_category(reason) == "complex64-unsupported"
+    issue, what = tc.DEVICE_KNOWN[U128]
+    reason = f"[device-known:{U128}] {issue}: {what}"
+    assert conftest._expect_category(reason) == U128
     assert conftest._expect_category("trnsci/trnblas#1: pending fix") == "other xfail"
     assert conftest._expect_category(None) == "other xfail"
 
@@ -124,6 +130,6 @@ def test_summary_categories():
     }
     s = conftest._expect_summary(stats)
     assert s["passed"] == 1
-    assert s["xfailed"] == {"complex64-unsupported": ["b"], "other xfail": ["c"]}
-    assert s["xpassed"] == {"complex64-unsupported": ["d"]}
+    assert s["xfailed"] == {U128: ["b"], "other xfail": ["c"]}
+    assert s["xpassed"] == {U128: ["d"]}
     assert s["new_failures"] == ["e"]
