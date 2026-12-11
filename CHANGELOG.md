@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Device conformance: with the suite's floor at SDK 2.34 (#158), the
+  `complex64-unsupported` `DEVICE_KNOWN` category is gone and
+  `complex128-fp32` covers only non-empty complex128 outputs that are inexact
+  at fp32 (#157, #127). Complex aten `mv` / `triu` / `tril` and right-side
+  `solve_triangular` work on the device on 2.34: all 856 complex64 cases and
+  96 empty-output complex128 cases passed in window 10.5. The narrowed rules
+  match that run case for case (1070 xfailed, 0 XPASS).
+
 ## [0.18.0] — 2026-12-11
 
 ### Changed
