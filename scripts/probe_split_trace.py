@@ -11,14 +11,18 @@ times the trace and the cache key:
 
     python scripts/probe_split_trace.py --system alkane10 [--slices 8] [--lnc 2]
     python scripts/probe_split_trace.py --system alkane10 --unrolled
+    python scripts/probe_split_trace.py --system alkane10 --tiles-per-trip 2
     python scripts/probe_split_trace.py --system alkane20 --list
     python scripts/probe_split_trace.py --system alkane20 --stub
 
 ``--unrolled`` replaces ``nl.fori_loop`` with a Python loop over int indices,
-which reproduces the trace before #162 (every tile at static offsets). Each
-specialization prints one line,
+which reproduces the trace before #162 (every tile at static offsets, in the
+same order for every ``--tiles-per-trip``). ``--tiles-per-trip T`` (1, 2 or
+4; default ``TRNBLAS_OZS_TILES_PER_TRIP``, else 1) takes the kernel with T
+tiles per rolled-loop trip and sets ``TRNBLAS_OZS_TILES_PER_TRIP`` to match.
+Each specialization prints one line,
 
-    SPLIT_COL R=<rows> C=<cols> k=<slices> lnc=<lnc> tiles=<traced tile bodies>
+    SPLIT_COL R=<rows> C=<cols> k=<slices> lnc=<lnc> tpt=<T> tiles=<traced tile bodies>
         ir_lines=<printed MLIR lines> trace_s=<source_to_mlir> key_s=<get_cache_key>
 
 and the run ends with a ``TOTAL`` line. A phase that fails prints ``ERROR`` in
@@ -38,11 +42,12 @@ element), and checks the digits against the host ``ozaki.split``
 ``NEURON_LOGICAL_NC_CONFIG`` to ``--lnc``. Off the device, with
 ``TRNBLAS_USE_SIMULATOR=1``, it runs under ``nki.simulate`` (digits only; the
 times mean nothing). For the run time before #162, run the same command with
-``--unrolled`` in a second process:
+``--unrolled`` in a second process, and each ``--tiles-per-trip`` in its own:
 
     export NEURON_LOGICAL_NC_CONFIG=2 TRNBLAS_REQUIRE_NKI=1
     python scripts/probe_split_trace.py --system alkane10 --run 20 --no-trace
     python scripts/probe_split_trace.py --system alkane10 --run 20 --no-trace --unrolled
+    python scripts/probe_split_trace.py --system alkane10 --run 20 --no-trace --tiles-per-trip 2
 """
 
 from __future__ import annotations
@@ -243,10 +248,10 @@ def _timed(fn):
     return out, f"{time.perf_counter() - t:.3f}"
 
 
-def _run_split(D, R: int, C: int, k: int, reps: int, seed: int = 0):
-    """(first-call s, median s of `reps` calls, digits == host split) of
-    `_ozaki_split_col_kernel` on a random (R, C) operand: inputs resident on
-    the device, or `nki.simulate` under TRNBLAS_USE_SIMULATOR."""
+def _run_split(D, kernel, R: int, C: int, k: int, reps: int, seed: int = 0):
+    """(first-call s, median s of `reps` calls, digits == host split) of the
+    split-col `kernel` on a random (R, C) operand: inputs resident on the
+    device, or `nki.simulate` under TRNBLAS_USE_SIMULATOR."""
     import numpy as np
     import torch
 
@@ -258,7 +263,6 @@ def _run_split(D, R: int, C: int, k: int, reps: int, seed: int = 0):
     rc = torch.full((k, Cp), 1003.0, dtype=torch.float32)  # as `_oz_device_split` builds it
     rc[0, :C] = torch.from_numpy((1003 + e).astype(np.float32))
     bits = X.view(torch.int32)
-    kernel = D._ozaki_split_col_kernel
     if D._use_simulator():
 
         def launch():
@@ -301,6 +305,12 @@ def main(argv=None) -> int:
     ap.add_argument("--lnc", type=int, default=2, choices=(1, 2))
     ap.add_argument("--target", default="trn2")
     ap.add_argument("--unrolled", action="store_true", help="the pre-#162 trace (Python loops)")
+    ap.add_argument(
+        "--tiles-per-trip",
+        type=int,
+        choices=(1, 2, 4),
+        help="tiles per rolled-loop trip (default: TRNBLAS_OZS_TILES_PER_TRIP, else 1)",
+    )
     ap.add_argument("--no-key", action="store_true", help="skip get_cache_key (trace only)")
     ap.add_argument("--no-trace", action="store_true", help="skip the trace and key timing")
     ap.add_argument("--run", type=int, default=0, metavar="N", help="launch, N timed calls")
@@ -312,13 +322,16 @@ def main(argv=None) -> int:
         _install_stub_nki()
     from trnblas.nki import dispatch as D
 
+    tpt = args.tiles_per_trip or D._ozs_tiles_per_trip()
+    os.environ["TRNBLAS_OZS_TILES_PER_TRIP"] = str(tpt)  # the native op picks the same kernel
     n, naux, nocc = SYSTEMS[args.system]
     n, naux, nocc = args.n or n, args.naux or naux, args.nocc or nocc
     k = args.slices
     shapes = split_col_shapes(scf_products(n, naux, nocc, args.chunk_gb), k)
     print(
         f"INFO n={n} naux={naux} nocc={nocc} k={k} lnc={args.lnc} target={args.target} "
-        f"unrolled={args.unrolled} stub={args.stub} specializations={len(shapes)}",
+        f"unrolled={args.unrolled} tiles_per_trip={tpt} stub={args.stub} "
+        f"specializations={len(shapes)}",
         flush=True,
     )
     if args.list:
@@ -354,7 +367,7 @@ def main(argv=None) -> int:
         return real_tile(*a, **kw)
 
     D._ozs_split_tile = counting_tile
-    kernel = D._ozaki_split_col_kernel
+    kernel = D._ozaki_split_col_kernel_for(tpt)
     tot = {"tiles": 0, "ops": 0, "trace": 0.0, "key": 0.0}
     for R, C in shapes:
         Cp = -(-C // 128) * 128
@@ -364,7 +377,10 @@ def main(argv=None) -> int:
             for pid in range(args.lnc):  # NKI traces each program of an LNC=2 grid
                 _STUB["pid"] = pid
                 kernel(_Tensor((R, 2 * C)), _Tensor((k, Cp)))
-            print(f"SPLIT_COL R={R} C={C} k={k} lnc={args.lnc} tiles={tiles[0]} ops={_STUB['ops']}")
+            print(
+                f"SPLIT_COL R={R} C={C} k={k} lnc={args.lnc} tpt={tpt} tiles={tiles[0]} "
+                f"ops={_STUB['ops']}"
+            )
             tot["tiles"] += tiles[0]
             tot["ops"] += _STUB["ops"]
             continue
@@ -395,7 +411,7 @@ def main(argv=None) -> int:
             tot["trace"] += float(trace_s) if trace_s[0].isdigit() else 0.0
             tot["key"] += float(key_s) if key_s[0].isdigit() else 0.0
         if args.run:
-            got, err = _timed(lambda R=R, C=C: _run_split(D, R, C, k, args.run))
+            got, err = _timed(lambda R=R, C=C: _run_split(D, kernel, R, C, k, args.run))
             if got is None:
                 fields.append(f"run={err}")
             else:
@@ -404,7 +420,9 @@ def main(argv=None) -> int:
                 fields += [f"ns_el={1e9 * med / (R * C):.3f}", f"digits={'ok' if ok else 'DIFF'}"]
                 tot["run"] = tot.get("run", 0.0) + med
                 tot["bad"] = tot.get("bad", 0) + (not ok)
-        print(f"SPLIT_COL R={R} C={C} k={k} lnc={args.lnc} " + " ".join(fields), flush=True)
+        print(
+            f"SPLIT_COL R={R} C={C} k={k} lnc={args.lnc} tpt={tpt} " + " ".join(fields), flush=True
+        )
     what = (
         f"ops={tot['ops']}" if args.stub else f"trace_s={tot['trace']:.3f} key_s={tot['key']:.3f}"
     )

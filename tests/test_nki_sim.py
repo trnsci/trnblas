@@ -323,19 +323,26 @@ class TestOzakiDeviceSplitSim:
 
     @pytest.mark.parametrize("lnc", ["1", "2"])
     @pytest.mark.parametrize(
-        "kind,shape,k",
+        "kind,shape,k,rolled",
         [
-            ("normal", (300, 1700), 6),  # both loops rolled: 3 column tiles + tail, 2 row + tail
-            ("bits", (130, 1600), 5),  # one full row tile: the column loop alone
-            ("wide", (520, 600), 4),  # one full column tile + tail: the row loop alone
-            ("normal", (700, 241), 8),  # one column tile: the programs split the rows
+            # rolled: the T > 1 (by LNC) that give a rolled loop of T-tile trips
+            ("normal", (300, 1700), 6, ((), ())),  # both loops rolled at T = 1
+            ("bits", (130, 1600), 5, ((), ())),  # one full row tile: the column loop alone
+            ("wide", (520, 600), 4, ((2,), (2,))),  # one full column tile: the row loop alone
+            ("normal", (700, 241), 8, ((2,), ())),  # one column tile: the programs split the rows
+            # tile counts with a remainder (n % T > 0) after the T-tile trips:
+            ("normal", (2341, 3), 3, ((2, 4), (2, 4))),  # 18 row tiles; 9 per program, from 1152
+            ("bits", (200, 4708), 4, ((2, 4), (2,))),  # 9 column tiles (T on the column loop)
+            ("wide", (1196, 1700), 6, ((2, 4), (2, 4))),  # 9 row tiles x 3 column tiles: 2-D
         ],
     )
-    def test_split_col_rolled_loops(self, kind, shape, k, lnc, monkeypatch):
+    def test_split_col_rolled_loops(self, kind, shape, k, rolled, lnc, monkeypatch):
         """#162: the rolled tile loops of `_ozaki_split_col_kernel` (both,
         each alone, and the LNC=2 row split, whose second program starts at a
-        nonzero row tile) give `ozaki.split`'s digits, and the same bits as
-        the loops unrolled at static offsets (the kernel before #162)."""
+        nonzero row tile), at 1, 2 and 4 tiles per trip
+        (TRNBLAS_OZS_TILES_PER_TRIP), give `ozaki.split`'s digits, and the
+        same bits as the loops unrolled at static offsets (the kernel before
+        #162)."""
         import numpy as np
 
         from trnblas import ozaki
@@ -343,25 +350,41 @@ class TestOzakiDeviceSplitSim:
 
         monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
         X = torch.from_numpy(self._data(kind, shape, "col", k))
-        d, e = dispatch._oz_device_split(X, k, "col")
         ref, e_ref = ozaki.split(X, k, per="col", pad=(128, 128))
-        assert np.array_equal(d.float().numpy(), ref.float().numpy())
-        assert np.array_equal(e, e_ref)
+        real_loop = dispatch.nl.fori_loop
 
         def python_loop(lower, upper, body, step=1, unroll=None):
             for i in range(lower, upper, step):
                 body(i)
 
-        monkeypatch.setattr(dispatch.nl, "fori_loop", python_loop)
-        d_unrolled, _ = dispatch._oz_device_split(X, k, "col")
-        assert torch.equal(d.view(torch.int16), d_unrolled.view(torch.int16))
+        with monkeypatch.context() as m:
+            m.setenv("TRNBLAS_OZS_TILES_PER_TRIP", "1")
+            m.setattr(dispatch.nl, "fori_loop", python_loop)
+            d_unrolled, _ = dispatch._oz_device_split(X, k, "col")
 
+        for t in (1, 2, 4):
+            steps = []
+
+            def loop(lower, upper, body, step=1, unroll=None, steps=steps):
+                steps.append(step)
+                return real_loop(lower, upper, body, step=step, unroll=unroll)
+
+            monkeypatch.setenv("TRNBLAS_OZS_TILES_PER_TRIP", str(t))
+            monkeypatch.setattr(dispatch.nl, "fori_loop", loop)
+            d, e = dispatch._oz_device_split(X, k, "col")
+            assert set(steps) <= {1, t}, (t, steps)
+            assert t == 1 or (t in steps) == (t in rolled[int(lnc) - 1]), (t, steps)
+            assert np.array_equal(d.float().numpy(), ref.float().numpy()), t
+            assert np.array_equal(e, e_ref), t
+            assert torch.equal(d.view(torch.int16), d_unrolled.view(torch.int16)), t
+
+    @pytest.mark.parametrize("tpt", ["1", "2"])
     @pytest.mark.parametrize("lnc", ["1", "2"])
-    def test_probe_split_trace_run(self, lnc):
+    def test_probe_split_trace_run(self, lnc, tpt):
         """`scripts/probe_split_trace.py --run` (#162, the window probe) on a
         small DF-SCF under the simulator: every split-col specialization's
-        digits are the host split's, and its trace has at most four tile
-        bodies per program."""
+        digits are the host split's, and its trace has at most 4 T tile
+        bodies per program (T tiles per trip, `--tiles-per-trip`)."""
         import subprocess
         import sys
         from pathlib import Path
@@ -369,7 +392,8 @@ class TestOzakiDeviceSplitSim:
         root = Path(__file__).resolve().parents[1]
         res = subprocess.run(
             [sys.executable, str(root / "scripts" / "probe_split_trace.py")]
-            + ["--n", "40", "--naux", "30", "--nocc", "4", "--lnc", lnc, "--run", "1"],
+            + ["--n", "40", "--naux", "30", "--nocc", "4", "--lnc", lnc, "--run", "1"]
+            + ["--tiles-per-trip", tpt],
             cwd=root,
             env=dict(os.environ, NEURON_LOGICAL_NC_CONFIG=lnc),
             capture_output=True,
@@ -381,7 +405,9 @@ class TestOzakiDeviceSplitSim:
         assert len(rows) == 6, res.stdout
         for row in rows:
             f = dict(x.split("=", 1) for x in row.split()[1:])
-            assert f["digits"] == "ok" and 1 <= int(f["tiles"]) <= 4 * int(lnc), row
+            assert f["tpt"] == tpt and f["digits"] == "ok", row
+            float(f["trace_s"]), float(f["key_s"])  # the trace and the BIR key built
+            assert 1 <= int(f["tiles"]) <= 4 * int(tpt) * int(lnc), row
 
     def test_nonfinite_and_subnormal_maximum(self):
         from trnblas.nki import dispatch

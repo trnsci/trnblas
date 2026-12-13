@@ -920,6 +920,30 @@ class _OzNonFinite(Exception):
     """A gemm_fp64 operand has inf / nan (seen by the device split)."""
 
 
+# Tiles per rolled-loop trip of the per-column split (#162):
+# TRNBLAS_OZS_TILES_PER_TRIP = 1 (default), 2 or 4, read when the kernel is
+# picked for a call. Each T is its own @nki.jit function, so T is part of
+# every cache key (NKI's in-process and persistent trace caches, the eager
+# handles, the NEFF cache). The digits are the same for every T.
+_OZS_TPT_KERNELS = {
+    1: "_ozaki_split_col_kernel",
+    2: "_ozaki_split_col_t2_kernel",
+    4: "_ozaki_split_col_t4_kernel",
+}
+
+
+def _ozs_tiles_per_trip() -> int:
+    v = os.environ.get("TRNBLAS_OZS_TILES_PER_TRIP", "").strip() or "1"
+    if v not in ("1", "2", "4"):
+        raise ValueError(f"TRNBLAS_OZS_TILES_PER_TRIP must be 1, 2 or 4, got {v!r}")
+    return int(v)
+
+
+def _ozaki_split_col_kernel_for(T: int | None = None):
+    """The split-col kernel for T tiles per trip (default: the env setting)."""
+    return globals()[_OZS_TPT_KERNELS[_ozs_tiles_per_trip() if T is None else T]]
+
+
 def _oz_simulate(kernel, *arrays: np.ndarray) -> np.ndarray:
     return np.asarray(nki.simulate(kernel)(*arrays))
 
@@ -944,7 +968,7 @@ def _oz_device_split(X: torch.Tensor, k: int, per: str):
     split_k, split_op = (
         (_ozaki_split_kernel, "ozaki_split")
         if rows
-        else (_ozaki_split_col_kernel, "ozaki_split_col")
+        else (_ozaki_split_col_kernel_for(), "ozaki_split_col")
     )
     bits = X.view(torch.int32)  # (R, 2C): a view of the raw bits, no copy
     sim = _use_simulator()
@@ -4165,15 +4189,35 @@ if HAS_NKI:
     # `nl.fori_loop`, whose index is a runtime scalar; `_ozs_win` addresses
     # HBM with it. Every element's digits come from the same instructions on
     # the same bits either way, so the digits do not change.
+    #
+    # Tiles per trip (T, `TRNBLAS_OZS_TILES_PER_TRIP`). On Trn2 the rolled
+    # kernel (T = 1) ran 1.28-1.95x slower than the unrolled one on
+    # multi-tile operands, and as fast on one tile. The guess, not profiled:
+    # a trip's loads and stores no longer overlap the neighbouring tiles'
+    # compute. With T = 2 or 4 a trip traces T tiles, each with its own SBUF
+    # tensors, for the scheduler to overlap. The T bodies are traced here:
+    # `nl.fori_loop` takes only unroll=True / False in NKI 0.8, and the
+    # partial unroll of `nki.experimental.fori_loop(unroll=k)` is a compiler
+    # pass that `nki.simulate` ignores, so the simulator could not check it.
 
-    def _ozs_loop(n, body):
-        """body(i) for i in range(n), traced once: a rolled `nl.fori_loop`
-        for two or more trips, a plain call with i = 0 (static offsets, the
-        same trace as before) for one."""
-        if n == 1:
-            body(0)
-        elif n > 1:
-            nl.fori_loop(0, n, body, unroll=False)
+    def _ozs_loop(n, body, T=1):
+        """body(i) for i in range(n). The first n - n % T tiles are a rolled
+        `nl.fori_loop` of step T whose trip calls body(i), body(i + 1), ...,
+        body(i + T - 1) on its runtime index i; the other n % T are plain
+        calls at static offsets. With fewer than two trips every tile is a
+        plain call (for n = 1, the trace before #162). At most 2 T - 1
+        bodies are traced; T = 1 is the kernel of #162's first device run."""
+        m = n - n % T if n >= 2 * T else 0
+        if m:
+
+            def trip(i):
+                body(i)
+                for j in range(1, T):
+                    body(i + j)
+
+            nl.fori_loop(0, m, body if T == 1 else trip, step=T, unroll=False)
+        for i in range(m, n):
+            body(i)
 
     def _ozs_win(t, r0, n, c0, w, s=None):
         """t[r0 : r0 + n, c0 : c0 + w] of a 2-D HBM tensor, or t[s, ...] of a
@@ -4564,11 +4608,11 @@ if HAS_NKI:
             _ozs_emax_cols(xw, out, ct, tail, W)
         return out
 
-    def _ozs_split_cols(xw, rcs, out, c0, cw, ws, k, W, rows):
+    def _ozs_split_cols(xw, rcs, out, c0, cw, ws, k, W, rows, T=1):
         """The W-column tile from c0 (cw real columns, ws stored), for the row
         tiles `rows` = (first row, full tiles, tail start, tail rows): the
-        full row tiles in one rolled loop, then the partial one. c0 may be a
-        rolled-loop scalar."""
+        full row tiles in one rolled loop of T tiles per trip, then the
+        partial one. c0 may be a rolled-loop scalar."""
         r0, RTn, rt, tail = rows
         rc = nl.ndarray((128, W), dtype=nl.float32, buffer=nl.sbuf)
         if ws < W:
@@ -4579,9 +4623,36 @@ if HAS_NKI:
             rr = r * 128 if r0 == 0 else r0 + r * 128
             _ozs_split_tile(_ozs_tile(xw, rr, 128, c0, cw, W), rc, out, rr, c0, ws, k, W)
 
-        _ozs_loop(RTn, row_tile)
+        _ozs_loop(RTn, row_tile, T)
         if tail:
             _ozs_split_tile(_ozs_tile(xw, rt, tail, c0, cw, W), rc, out, rt, c0, ws, k, W)
+
+    def _ozs_split_col(xw, rcs, T):
+        """The body of `_ozaki_split_col_kernel`, with T tiles per trip of the
+        innermost rolled loop: the row tiles', or the column tiles' when a
+        column has at most one full row tile."""
+        R = xw.shape[0]
+        C = xw.shape[1] // 2
+        k = rcs.shape[0]
+        W = _ozs_col_width(C)
+        Rp = ((R + 127) // 128) * 128
+        Cp = ((C + 127) // 128) * 128
+        out = nl.ndarray((k, Rp, Cp), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+        if C <= W:
+            _ozs_split_cols(xw, rcs, out, 0, C, Cp, k, W, _ozs_range(R, 128), T)
+            return out
+        RT = R // 128
+        rows = (0, RT, RT * 128, R - RT * 128)
+        c0, NCT, ct, tail = _ozs_range(C, W)
+
+        def col_tile(c):
+            cc = c * W if c0 == 0 else c0 + c * W
+            _ozs_split_cols(xw, rcs, out, cc, W, W, k, W, rows, T)
+
+        _ozs_loop(NCT, col_tile, T if RT < 2 else 1)
+        if tail:
+            _ozs_split_cols(xw, rcs, out, ct, tail, Cp - ct, k, W, rows, T)
+        return out
 
     @nki.jit
     def _ozaki_split_col_kernel(xw, rcs):
@@ -4595,29 +4666,21 @@ if HAS_NKI:
         The full column tiles and, in each, the full row tiles are rolled
         loops (#162), so a trace holds at most four tile bodies per program
         (full or partial rows, full or partial columns) whatever the operand
-        size; the digits are those of the unrolled loops."""
-        R = xw.shape[0]
-        C = xw.shape[1] // 2
-        k = rcs.shape[0]
-        W = _ozs_col_width(C)
-        Rp = ((R + 127) // 128) * 128
-        Cp = ((C + 127) // 128) * 128
-        out = nl.ndarray((k, Rp, Cp), dtype=nl.bfloat16, buffer=nl.shared_hbm)
-        if C <= W:
-            _ozs_split_cols(xw, rcs, out, 0, C, Cp, k, W, _ozs_range(R, 128))
-            return out
-        RT = R // 128
-        rows = (0, RT, RT * 128, R - RT * 128)
-        c0, NCT, ct, tail = _ozs_range(C, W)
+        size; the digits are those of the unrolled loops. One tile per trip;
+        `_ozaki_split_col_kernel_for` picks the T = 2 and 4 variants."""
+        return _ozs_split_col(xw, rcs, 1)
 
-        def col_tile(c):
-            cc = c * W if c0 == 0 else c0 + c * W
-            _ozs_split_cols(xw, rcs, out, cc, W, W, k, W, rows)
+    @nki.jit
+    def _ozaki_split_col_t2_kernel(xw, rcs):
+        """`_ozaki_split_col_kernel` with two tiles per rolled-loop trip, at
+        most 8 tile bodies per program (TRNBLAS_OZS_TILES_PER_TRIP=2)."""
+        return _ozs_split_col(xw, rcs, 2)
 
-        _ozs_loop(NCT, col_tile)
-        if tail:
-            _ozs_split_cols(xw, rcs, out, ct, tail, Cp - ct, k, W, rows)
-        return out
+    @nki.jit
+    def _ozaki_split_col_t4_kernel(xw, rcs):
+        """`_ozaki_split_col_kernel` with four tiles per rolled-loop trip, at
+        most 16 tile bodies per program (TRNBLAS_OZS_TILES_PER_TRIP=4)."""
+        return _ozs_split_col(xw, rcs, 4)
 
     @nki.jit
     def _mp2_energy_kernel(T_flat, eps_occ_chunk, eps_occ_full, eps_vir_col, eps_vir_row):

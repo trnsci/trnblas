@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--run N` adds the kernel's first-call and warm run times on the device,
   with a digit check against the host split. `--unrolled` reproduces the
   loops before #162, and `--stub` counts on any host without nki.
+- `TRNBLAS_OZS_TILES_PER_TRIP` (#162): 1 (the default), 2 or 4 tiles per
+  trip of the per-column device split's rolled loops, so the rolled kernel's
+  device run time can be compared at each T. A trip of T tiles gives the
+  scheduler T tiles, each with its own SBUF tensors, to overlap. The trace
+  grows to at most 4T tile bodies per program: alkane10's six
+  specializations (k = 8, LNC=2) trace 56 at T = 2 and 96 at T = 4, against
+  32 at T = 1. Each T is its own kernel, so T is part of every cache key. The
+  default kernel is unchanged, and the digits are the same for every T.
+  `probe_split_trace.py --tiles-per-trip T` runs the probe at T.
 
 ### Changed
 

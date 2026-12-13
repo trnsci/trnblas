@@ -181,6 +181,22 @@ _KERNELS = {
         lambda d: d._ozaki_split_col_kernel,
         lambda: (_i32(130, 2 * 1600), _f32(5, 1664)),
     ),
+    # T = 2 and 4 tiles per rolled-loop trip, each with a remainder after
+    # the trips (TRNBLAS_OZS_TILES_PER_TRIP): 9 row tiles in rolled column
+    # tiles (2-D offsets), 9 column tiles of one full row tile (the column
+    # loop takes T), and one column tile of 18 row tiles (9 per program).
+    **{
+        f"ozaki_split_col_t{t}_{tag}": (
+            lambda d, t=t: getattr(d, f"_ozaki_split_col_t{t}_kernel"),
+            lambda R=R, C=C, k=k: (_i32(R, 2 * C), _f32(k, -(-C // 128) * 128)),
+        )
+        for t in (2, 4)
+        for tag, (R, C, k) in (
+            ("2d", (1196, 1700, 6)),
+            ("cols", (200, 4708, 4)),
+            ("rows", (2341, 3, 3)),
+        )
+    },
     # Ozaki II prototype (#132): every family; K over several groups plus a
     # remainder, an odd M-tile count, an N tail; two M tiles (column split);
     # one tile. The CRT at 16 / 14 / 12 moduli with an N tail, and tiny.
@@ -222,6 +238,10 @@ _KERNELS = {
 }
 
 
+# the split-col kernels with 2 and 4 tiles per rolled-loop trip (#162)
+_SPLIT_COL_TPT = sorted(k for k in _KERNELS if k.startswith("ozaki_split_col_t"))
+
+
 def _k2():
     from trnblas.nki import ozaki2_kernels
 
@@ -251,6 +271,7 @@ _LNC2 = {
     "ozaki_split_col_narrow",
     "ozaki_split_col_2d",
     "ozaki_split_col_one_row",
+    *_SPLIT_COL_TPT,
     *(k for k in _KERNELS if k.startswith("ozaki2_")),
 }
 
@@ -293,19 +314,21 @@ def test_lnc_split_kernel_verifies_at_lnc1(kernel_id):
     ).verify()
 
 
+@pytest.mark.parametrize("tpt", [1, 2, 4])
 @pytest.mark.parametrize("lnc", [1, 2])
-def test_ozaki_split_col_trace_is_size_independent(lnc):
-    """#162: the split-col trace does not grow with the operand. (300, 1700)
-    and (1300, 13000) have the same tile structure (full and partial row and
-    column tiles, at least two full ones of each per program), and the second
-    has 20x the tiles; NKI 0.8 unrolls `nl.affine_range`, so with Python-range
-    loops its trace would be ~20x larger. With the rolled loops the two
-    traces are the same size, within 5%."""
+def test_ozaki_split_col_trace_is_size_independent(lnc, tpt):
+    """#162: the split-col trace does not grow with the operand. (1196, 1700)
+    and (5292, 6000) have the same tile structure (full and partial row and
+    column tiles, at least two full ones of each per program, 9 and 41 full
+    row tiles: one past a multiple of T = 2 and 4), and the second has 12x
+    the tiles; NKI 0.8 unrolls `nl.affine_range`, so with Python-range loops
+    its trace would be ~12x larger. With the rolled loops the two traces are
+    the same size, within 5%, at T = 1, 2 and 4 tiles per trip."""
     from trnblas.nki import dispatch
 
     def lines(R, C):
         res = source_to_mlir(
-            dispatch._ozaki_split_col_kernel,
+            dispatch._ozaki_split_col_kernel_for(tpt),
             _i32(R, 2 * C),
             _f32(6, -(-C // 128) * 128),
             target="trn2",
@@ -315,8 +338,30 @@ def test_ozaki_split_col_trace_is_size_independent(lnc):
         res.verify()
         return str(res).count("\n")
 
-    small, big = lines(300, 1700), lines(1300, 13000)
+    small, big = lines(1196, 1700), lines(5292, 6000)
     assert big <= 1.05 * small, (small, big)
+
+
+@pytest.mark.parametrize("lnc", [1, 2])
+@pytest.mark.parametrize("kernel_id", _SPLIT_COL_TPT)
+def test_ozaki_split_col_tiles_per_trip_cache_key(kernel_id, lnc, monkeypatch, tmp_path):
+    """The T = 2 and 4 split-col kernels get through NKI's MLIR -> BIR
+    pipeline behind the NEFF-cache key (`get_cache_key`, as a fresh process
+    computes it; `scripts/probe_split_trace.py` times it), and their keys
+    differ from the T = 1 kernel's on the same inputs."""
+    from nki.framework.compiled import StandaloneKernel
+
+    from trnblas.nki import dispatch
+
+    monkeypatch.setenv("NKI_COMPILE_CACHE_URL", str(tmp_path))
+    get_kernel, make_inputs = _KERNELS[kernel_id]
+    args = make_inputs()
+
+    def key(kernel):
+        sk = kernel[lnc]._to_subclass(StandaloneKernel, target="trn2")
+        return sk.get_cache_key(*args)
+
+    assert key(get_kernel(dispatch)) != key(dispatch._ozaki_split_col_kernel)
 
 
 def test_every_kernel_is_covered():

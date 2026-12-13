@@ -129,7 +129,8 @@ def _ozaki_split_col_fake(xw, rcs):
 @nki_op("trnblas::ozaki_split_col", mutates_args={}, fake_fn=_ozaki_split_col_fake)
 def ozaki_split_col(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
     # Gridless: at LNC=2 the two programs split the column tiles by program_id.
-    return _alloc.run(_d._ozaki_split_col_kernel, xw, rcs)
+    # TRNBLAS_OZS_TILES_PER_TRIP picks the T = 1, 2 or 4 kernel (same digits).
+    return _alloc.run(_d._ozaki_split_col_kernel_for(), xw, rcs)
 
 
 # ── Ozaki II prototype (#132) ────────────────────────────────────────────────
