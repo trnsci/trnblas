@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   computed every tile, so the call ran no faster than at LNC=1. The programs
   now split the row tiles there, as they already did for C ≤ 512 (#166). The
   digits are unchanged, bit for bit, and so is the kernel's trace at LNC=1 and
-  for every other C (their NEFF-cache keys still hit).
+  for every other C (their NEFF-cache keys still hit). On Trn2 at LNC=2 the
+  alkane20 (120295, 520) split went from 129.5 ms to 61.3 ms.
 
 ### Changed
 
