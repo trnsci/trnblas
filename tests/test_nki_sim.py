@@ -322,12 +322,12 @@ class TestOzakiDeviceSplitSim:
         assert np.array_equal(e, e_ref)
 
     @pytest.mark.parametrize("lnc", ["1", "2"])
-    @pytest.mark.parametrize("C", [8, 520, 1000, 1024])
+    @pytest.mark.parametrize("C", [8, 520, 1000, 1024, 1030, 1206, 1536, 2047])
     def test_split_col_program_split(self, C, lnc, monkeypatch):
-        """#166: the split-col kernel's LNC=2 program split by C (the row
-        tiles below two full column tiles, the column tiles from there) gives
-        the host split's digits at either LNC: an odd row-tile count (the
-        middle tile shared) and a row tail."""
+        """#166, #168: the split-col kernel's LNC=2 program split (a share of
+        the full column tiles each, then the row tiles of a full tile left
+        over and of the tail) gives the host split's digits at either LNC: an
+        odd row-tile count (the middle tile shared) and a row tail."""
         import numpy as np
 
         from trnblas import ozaki

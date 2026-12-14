@@ -170,12 +170,13 @@ def test_device_split_digits_are_the_host_split(require_nki, kind, shape, k, per
     )
 
 
-@pytest.mark.parametrize("C", [8, 520, 1000, 1024])
+@pytest.mark.parametrize("C", [8, 520, 1000, 1024, 1030, 1206, 1536, 2047])
 def test_device_split_col_program_split(require_nki, C):
-    """#166: the split-col kernel's LNC=2 program split by C (the row tiles
-    below two full column tiles, the column tiles from there) changes no
-    digit: `ozaki.split`'s digits bit for bit at any LNC, with a digest per
-    LNC. 1000 rows: an odd row-tile count (the middle tile shared) and a tail."""
+    """#166, #168: the split-col kernel's LNC=2 program split (a share of
+    the full column tiles each, then the row tiles of a full tile left over
+    and of the tail) changes no digit: `ozaki.split`'s digits bit for bit at
+    any LNC, with a digest per LNC. 1000 rows: an odd row-tile count (the
+    middle tile shared) and a tail."""
     X = torch.from_numpy(_split_inputs("bits", (1000, C), "col", seed=C))
     d, e = D._oz_device_split(X, 8, "col")
     ref, e_ref = ozaki.split(X, 8, per="col", pad=(ozaki.TILE_K, ozaki.TILE_K))

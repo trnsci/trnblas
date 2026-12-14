@@ -95,6 +95,8 @@ def _pair_sym_inputs():
 
 
 # kernel id -> (kernel lookup on dispatch, example inputs matching the host wrappers)
+_SPLIT_COL_CS = (8, 520, 1000, 1024, 1030, 1206, 1536, 2047)
+
 _KERNELS = {
     **{
         f"gemm_{tm}_{tk}_{tn}": (
@@ -170,15 +172,16 @@ _KERNELS = {
         lambda d: d._ozaki_split_col_kernel,
         lambda: (_i32(8400, 2 * 241), _f32(8, 256)),
     ),
-    # The split-col program split by C (#166): one partial column tile (C=8),
-    # one full tile and a tail (520, 1000: the programs split the row tiles),
-    # two full tiles (1024: the column tiles); an odd row-tile count and a tail.
+    # The split-col program split by C (#166, #168): one partial column tile
+    # (C=8); one full tile and a tail (520, 1000); two full tiles (1024), and
+    # a tail (1030, 1206); three, an odd count (1536), and a tail (2047). An
+    # odd row-tile count and a row tail.
     **{
         f"ozaki_split_col_c{c}": (
             lambda d: d._ozaki_split_col_kernel,
             lambda c=c: (_i32(3 * 128 + 5, 2 * c), _f32(8, -(-c // 128) * 128)),
         )
-        for c in (8, 520, 1000, 1024)
+        for c in _SPLIT_COL_CS
     },
     # Ozaki II prototype (#132): every family; K over several groups plus a
     # remainder, an odd M-tile count, an N tail; two M tiles (column split);
@@ -248,7 +251,7 @@ _LNC2 = {
     "ozaki_split_tiny",
     "ozaki_split_col",
     "ozaki_split_col_narrow",
-    *(f"ozaki_split_col_c{c}" for c in (8, 520, 1000, 1024)),
+    *(f"ozaki_split_col_c{c}" for c in _SPLIT_COL_CS),
     *(k for k in _KERNELS if k.startswith("ozaki2_")),
 }
 
@@ -291,21 +294,37 @@ def test_lnc_split_kernel_verifies_at_lnc1(kernel_id):
     ).verify()
 
 
-@pytest.mark.parametrize("C,bodies", [(8, 6), (520, 12), (1000, 12), (1024, 8)])
-def test_split_col_lnc2_program_split(C, bodies, monkeypatch):
-    """#166: at LNC=2 the split-col kernel's two programs share the work.
-    Tile bodies traced over both programs, 389 rows (three full row tiles,
-    the middle one shared, and a tail): below two full column tiles each
-    program takes its half of the row tiles across all the column tiles
-    (12 for 520 and 1000: before #166 both programs took every tile, 16);
-    from two full column tiles, its half of the column tiles."""
+@pytest.mark.parametrize(
+    "C,bodies,cols",
+    [
+        (8, 6, 768),
+        (520, 12, 3840),
+        (1000, 12, 6144),
+        (1024, 8, 4096),
+        (1030, 14, 4864),
+        (1206, 14, 5632),
+        (1536, 14, 7168),
+        (2047, 20, 10240),
+    ],
+)
+def test_split_col_lnc2_program_split(C, bodies, cols, monkeypatch):
+    """#166, #168: at LNC=2 the split-col kernel's two programs share the
+    work. Tile bodies traced over both programs, 389 rows: three full row
+    tiles and a tail, so a row split gives each program 3 bodies (the middle
+    tile and the tail in both) and all the rows are 4. Each program takes an
+    equal share of the full column tiles over all the rows, and its half of
+    the rows of the rest: a full tile left over and the column tail. Before,
+    both programs took every tile for 520 and 1000 (16, #166), and the
+    middle tile and the tail over all the rows from 1024 (16, 16, 16, 24).
+    `cols` sums the tile widths: the tail tile is its stored width, C - ct
+    rounded up to 128 (8 -> 128, 182 -> 256), no longer 512 (#168)."""
     from trnblas.nki import dispatch
 
     calls = []
     real = dispatch._ozs_split_tile
 
     def counting(*a, **kw):
-        calls.append(a[3:5])
+        calls.append(a[7])
         return real(*a, **kw)
 
     monkeypatch.setattr(dispatch, "_ozs_split_tile", counting)
@@ -318,7 +337,7 @@ def test_split_col_lnc2_program_split(C, bodies, monkeypatch):
         lnc=2,
         frontend=FrontendKind.TRACER,
     ).verify()
-    assert len(calls) == bodies
+    assert (len(calls), sum(calls)) == (bodies, cols)
 
 
 def test_every_kernel_is_covered():
