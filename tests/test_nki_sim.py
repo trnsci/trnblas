@@ -321,6 +321,25 @@ class TestOzakiDeviceSplitSim:
         assert np.array_equal(d.float().numpy(), ref.float().numpy())
         assert np.array_equal(e, e_ref)
 
+    @pytest.mark.parametrize("lnc", ["1", "2"])
+    @pytest.mark.parametrize("C", [8, 520, 1000, 1024])
+    def test_split_col_program_split(self, C, lnc, monkeypatch):
+        """#166: the split-col kernel's LNC=2 program split by C (the row
+        tiles below two full column tiles, the column tiles from there) gives
+        the host split's digits at either LNC: an odd row-tile count (the
+        middle tile shared) and a row tail."""
+        import numpy as np
+
+        from trnblas import ozaki
+        from trnblas.nki import dispatch
+
+        monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+        X = torch.from_numpy(self._data("bits", (3 * 128 + 5, C), "col", C))
+        d, e = dispatch._oz_device_split(X, 8, "col")
+        ref, e_ref = ozaki.split(X, 8, per="col", pad=(128, 128))
+        assert np.array_equal(d.float().numpy(), ref.float().numpy())
+        assert np.array_equal(e, e_ref)
+
     def test_nonfinite_and_subnormal_maximum(self):
         from trnblas.nki import dispatch
 
