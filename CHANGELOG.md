@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `gemm_fp64` device split, per column (`_ozaki_split_col_kernel`), at LNC=2:
+  with one full 512-column tile and a tail (512 < C < 1024), both programs
+  computed every tile, so the call ran no faster than at LNC=1. The programs
+  now split the row tiles there, as they already did for C ≤ 512 (#166). The
+  digits are unchanged, bit for bit, and so is the kernel's trace at LNC=1 and
+  for every other C (their NEFF-cache keys still hit).
+
 ### Changed
 
 - Device conformance: with the suite's floor at SDK 2.34 (#158), the

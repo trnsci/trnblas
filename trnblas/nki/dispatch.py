@@ -4546,8 +4546,8 @@ if HAS_NKI:
         `ozaki.split(X, k, per="col", pad=(128, 128))`, in X's layout (so B's
         are K-major as the GEMM kernel takes them). `rcs` (k, Cp) fp32 holds
         1003 + e_j in row 0 (padding columns any moderate value). At LNC=2
-        the programs split the column tiles, or the row tiles when there is
-        only one column tile."""
+        the programs split the column tiles when there are at least two full
+        ones (C >= 1024), else the row tiles (#166)."""
         R = xw.shape[0]
         C = xw.shape[1] // 2
         k = rcs.shape[0]
@@ -4558,8 +4558,15 @@ if HAS_NKI:
         if C <= W:
             _ozs_split_cols(xw, rcs, out, 0, C, Cp, k, W, _ozs_range(R, 128))
             return out
-        RT = R // 128
-        rows = (0, RT, RT * 128, R - RT * 128)
+        if C < 2 * W:
+            # One full column tile and a tail (#166): `_ozs_range(C, W)` gives
+            # every program both, so the programs split the row tiles instead.
+            # The same tile bodies, so the same digits; at LNC=1 this is the
+            # same row range (and trace) as below.
+            rows = _ozs_range(R, 128)
+        else:
+            RT = R // 128
+            rows = (0, RT, RT * 128, R - RT * 128)
         c0, NCT, ct, tail = _ozs_range(C, W)
         if NCT:
             for c in nl.affine_range(NCT):
