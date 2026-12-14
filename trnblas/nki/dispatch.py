@@ -4558,7 +4558,8 @@ if HAS_NKI:
         1003 + e_j in row 0 (padding columns any moderate value). At LNC=2
         each program takes an equal share of the full column tiles, over all
         the rows; the programs split the row tiles of the rest, a full tile
-        left over (an odd count) and the partial tail (#166, #168)."""
+        left over (an odd count) and the partial tail (#166, #168). The tail
+        tile is as wide as its stored columns, C - ct rounded up to 128."""
         R = xw.shape[0]
         C = xw.shape[1] // 2
         k = rcs.shape[0]
@@ -4586,7 +4587,10 @@ if HAS_NKI:
         for c in range(cs, ct, W):
             _ozs_split_cols(xw, rcs, out, c, W, W, k, W, rows)
         if C - ct:
-            _ozs_split_cols(xw, rcs, out, ct, C - ct, Cp - ct, k, W, rows)
+            # The tail tile at its stored width, C - ct rounded up to 128
+            # (#168), as for C <= W: the columns past it were never stored.
+            Wt = _ozs_col_width(C - ct)
+            _ozs_split_cols(xw, rcs, out, ct, C - ct, Cp - ct, k, Wt, rows)
         return out
 
     @nki.jit

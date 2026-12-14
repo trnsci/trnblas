@@ -295,10 +295,19 @@ def test_lnc_split_kernel_verifies_at_lnc1(kernel_id):
 
 
 @pytest.mark.parametrize(
-    "C,bodies",
-    [(8, 6), (520, 12), (1000, 12), (1024, 8), (1030, 14), (1206, 14), (1536, 14), (2047, 20)],
+    "C,bodies,cols",
+    [
+        (8, 6, 768),
+        (520, 12, 3840),
+        (1000, 12, 6144),
+        (1024, 8, 4096),
+        (1030, 14, 4864),
+        (1206, 14, 5632),
+        (1536, 14, 7168),
+        (2047, 20, 10240),
+    ],
 )
-def test_split_col_lnc2_program_split(C, bodies, monkeypatch):
+def test_split_col_lnc2_program_split(C, bodies, cols, monkeypatch):
     """#166, #168: at LNC=2 the split-col kernel's two programs share the
     work. Tile bodies traced over both programs, 389 rows: three full row
     tiles and a tail, so a row split gives each program 3 bodies (the middle
@@ -306,14 +315,16 @@ def test_split_col_lnc2_program_split(C, bodies, monkeypatch):
     equal share of the full column tiles over all the rows, and its half of
     the rows of the rest: a full tile left over and the column tail. Before,
     both programs took every tile for 520 and 1000 (16, #166), and the
-    middle tile and the tail over all the rows from 1024 (16, 16, 16, 24)."""
+    middle tile and the tail over all the rows from 1024 (16, 16, 16, 24).
+    `cols` sums the tile widths: the tail tile is its stored width, C - ct
+    rounded up to 128 (8 -> 128, 182 -> 256), no longer 512 (#168)."""
     from trnblas.nki import dispatch
 
     calls = []
     real = dispatch._ozs_split_tile
 
     def counting(*a, **kw):
-        calls.append(a[3:5])
+        calls.append(a[7])
         return real(*a, **kw)
 
     monkeypatch.setattr(dispatch, "_ozs_split_tile", counting)
@@ -326,7 +337,7 @@ def test_split_col_lnc2_program_split(C, bodies, monkeypatch):
         lnc=2,
         frontend=FrontendKind.TRACER,
     ).verify()
-    assert len(calls) == bodies
+    assert (len(calls), sum(calls)) == (bodies, cols)
 
 
 def test_every_kernel_is_covered():
