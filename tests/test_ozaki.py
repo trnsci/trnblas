@@ -396,6 +396,140 @@ def test_gemm_fp64_native_route_empty(native_reference):
     assert not native_reference
 
 
+# ── matrix-vector placement (#174) ───────────────────────────────────────────
+
+# (M, K, N, transA, transB): a column (N = 1) and a row (M = 1) result, a dot
+# product, tiny K, and transposed operands; the d / J products of the DF-SCF
+# J build (#173) are (w, npair) @ (npair, 1) with A a transposed view and
+# (npair, w) @ (w, 1).
+VECTOR_CASES = [
+    (300, 777, 1, False, False),
+    (1, 777, 260, False, False),
+    (1, 500, 1, False, False),
+    (90, 1, 1, False, False),
+    (1, 3, 40, False, False),
+    (200, 650, 1, True, False),
+    (1, 650, 130, False, True),
+    (1, 400, 150, True, True),
+]
+
+
+def _vector_operands(M, K, N, transA, transB, seed=0):
+    A, B = _inputs(M, K, N, seed=seed)
+    a = A.T.contiguous() if transA else A
+    b = B.T.contiguous() if transB else B
+    return A, B, a, b
+
+
+@pytest.mark.parametrize("M,K,N,transA,transB", VECTOR_CASES)
+def test_vector_products_are_placed_on_the_host(native_reference, M, K, N, transA, transB):
+    """min(M, N) == 1 with host operands: host fp64, no kernel launch, no
+    split; bitwise the host matmul on the same views (`vector="host"`, the
+    default)."""
+    A, B, a, b = _vector_operands(M, K, N, transA, transB, seed=M + N)
+    C = trnblas.gemm_fp64(a, b, transA=transA, transB=transB)
+    opa = a.mT if transA else a
+    opb = b.mT if transB else b
+    assert C.dtype == torch.float64 and C.shape == (M, N) and C.device.type == "cpu"
+    assert torch.equal(C, torch.matmul(opa, opb))
+    torch.testing.assert_close(C, A @ B, rtol=1e-13, atol=1e-13)
+    assert not native_reference and not native_reference.split and not native_reference.combine
+
+
+@pytest.mark.parametrize("M,K,N,transA,transB", VECTOR_CASES)
+def test_vector_products_ozaki_route_unchanged(native_reference, M, K, N, transA, transB):
+    """`vector="ozaki"` keeps the 0.18 route: the device split, the slice
+    products and the combine, bitwise `reference_gemm`, fp64-accurate."""
+    A, B, a, b = _vector_operands(M, K, N, transA, transB, seed=M + N)
+    C = trnblas.gemm_fp64(a, b, slices=8, transA=transA, transB=transB, vector="ozaki")
+    assert torch.equal(C, ozaki.reference_gemm(A, B, 8))
+    assert native_reference and native_reference.split
+    assert _max_cw(C, A, B) < 2e-15
+
+
+def test_vector_route_long_k(native_reference):
+    """A long K (the alkane20 J build's npair is 120295): host fp64 against
+    an exactly rounded reference; the Ozaki route on a shorter K."""
+    import math
+
+    A, B = _inputs(7, 120295, 1, seed=3)
+    C = trnblas.gemm_fp64(A, B)
+    exact = torch.tensor(
+        [[math.fsum((A[i] * B[:, 0]).tolist())] for i in range(7)], dtype=torch.float64
+    )
+    scale = A.abs() @ B.abs()
+    assert ((C - exact).abs() / scale).max().item() < 1e-14
+    assert not native_reference
+    A, B = _inputs(5, 9000, 1, seed=4)
+    C = trnblas.gemm_fp64(A, B, vector="ozaki")
+    assert torch.equal(C, ozaki.reference_gemm(A, B, 8)) and native_reference
+
+
+def test_vector_route_keeps_matrices_and_empties(native_reference):
+    """min(M, N) > 1 takes the Ozaki route whatever `vector` is; empty
+    products are unchanged; a float32 vector product returns float64."""
+    A, B = _inputs(2, 300, 3, seed=6)
+    for v in ("host", "ozaki", None):
+        native_reference.clear()
+        assert torch.equal(trnblas.gemm_fp64(A, B, vector=v), ozaki.reference_gemm(A, B, 8))
+        assert len(native_reference) == 1
+    native_reference.clear()
+    assert trnblas.gemm_fp64(torch.ones(0, 3), torch.ones(3, 1)).shape == (0, 1)
+    assert torch.equal(
+        trnblas.gemm_fp64(torch.ones(1, 0), torch.ones(0, 1)),
+        torch.zeros(1, 1, dtype=torch.float64),
+    )
+    A32, B32 = torch.randn(1, 50), torch.randn(50, 20)
+    C = trnblas.gemm_fp64(A32, B32)
+    assert C.dtype == torch.float64 and torch.equal(C, A32.double() @ B32.double())
+    assert not native_reference
+
+
+def test_vector_route_nonfinite(native_reference):
+    A, B = _inputs(1, 40, 6, seed=7)
+    A[0, 3] = float("nan")
+    C = trnblas.gemm_fp64(A, B)
+    assert torch.equal(C.isnan(), (A @ B).isnan()) and not native_reference
+
+
+def test_vector_route_env_and_validation(native_reference, monkeypatch):
+    """TRNBLAS_GEMM_FP64_VECTOR sets the default; the argument wins; bad
+    values raise ValueError (also for matrices, before any work)."""
+    A, B = _inputs(64, 200, 1, seed=8)
+    monkeypatch.setenv("TRNBLAS_GEMM_FP64_VECTOR", "ozaki")
+    assert torch.equal(trnblas.gemm_fp64(A, B), ozaki.reference_gemm(A, B, 8))
+    assert len(native_reference) == 1
+    assert torch.equal(trnblas.gemm_fp64(A, B, vector="host"), A @ B)
+    assert len(native_reference) == 1
+    monkeypatch.setenv("TRNBLAS_GEMM_FP64_VECTOR", " Host ")
+    assert torch.equal(trnblas.gemm_fp64(A, B), A @ B) and len(native_reference) == 1
+    monkeypatch.setenv("TRNBLAS_GEMM_FP64_VECTOR", "device")
+    with pytest.raises(ValueError, match="TRNBLAS_GEMM_FP64_VECTOR"):
+        trnblas.gemm_fp64(A, B)
+    monkeypatch.delenv("TRNBLAS_GEMM_FP64_VECTOR")
+    for bad in ("gemv", "", 1, True):
+        with pytest.raises(ValueError, match="vector"):
+            trnblas.gemm_fp64(A, B, vector=bad)
+        with pytest.raises(ValueError, match="vector"):
+            trnblas.gemm_fp64(A, A.T, vector=bad)
+    assert len(native_reference) == 1
+
+
+def test_vector_route_scheme_ozaki2(monkeypatch, native_reference):
+    """The placement does not depend on `scheme`: an Ozaki II vector product
+    of host operands is host fp64 too."""
+    A, B = _inputs(1, 120, 30, seed=9)
+    assert torch.equal(trnblas.gemm_fp64(A, B, scheme="ozaki2"), A @ B)
+    assert not native_reference
+
+
+def test_vector_route_off_device_unchanged(host_route):
+    """Off the device gemm_fp64 was already host fp64: both settings agree."""
+    A, B = _inputs(1, 70, 9, seed=10)
+    assert torch.equal(trnblas.gemm_fp64(A, B), A @ B)
+    assert torch.equal(trnblas.gemm_fp64(A, B, vector="ozaki"), A @ B)
+
+
 # ── device split route (#123) ────────────────────────────────────────────────
 
 
