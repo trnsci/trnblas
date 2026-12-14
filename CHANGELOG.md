@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   digits are unchanged, bit for bit, and so is the kernel's trace at LNC=1 and
   for every other C (their NEFF-cache keys still hit). On Trn2 at LNC=2 the
   alkane20 (120295, 520) split went from 129.5 ms to 61.3 ms.
+- `gemm_fp64` device split, per column (`_ozaki_split_col_kernel`): from
+  two full 512-column tiles, both LNC=2 programs still computed the partial
+  column tail, and an odd middle tile, over all the rows; and the tail was
+  computed 512 wide whatever its width. Each program now takes an equal share
+  of the full tiles, the programs split the row tiles of the rest, and the
+  tail tile is its stored width (the tail rounded up to 128) at any LNC
+  (#168). The digits are unchanged, bit for bit. On Trn2 at LNC=2, alkane10
+  (31375, 1206) went from 32.2 ms to 20.9 ms and alkane20 (120295, 520) from
+  61.4 ms to 42.1 ms; the alkane20 split-col pass from 217.2 ms to 197.7 ms.
 
 ### Changed
 
