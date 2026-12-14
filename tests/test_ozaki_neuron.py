@@ -188,6 +188,23 @@ def test_device_split_col_program_split(require_nki, C):
     )
 
 
+@pytest.mark.parametrize("C", [8, 520, 1030, 1206])
+def test_device_split_row_tail(require_nki, C):
+    """#170: the per-row split kernel's column tail at its stored width (C
+    past the last full 512 rounded up to 128) changes no digit:
+    `ozaki.split`'s digits bit for bit at any LNC, with a digest per LNC.
+    1000 rows: an odd row-tile count (the middle tile shared) and a tail."""
+    X = torch.from_numpy(_split_inputs("bits", (1000, C), "row", seed=C))
+    d, e = D._oz_device_split(X, 8, "row")
+    ref, e_ref = ozaki.split(X, 8, per="row", pad=(ozaki.TILE_K, ozaki.TILE_K))
+    got = d.cpu()
+    assert np.array_equal(got.float().numpy(), ref.float().numpy())
+    assert np.array_equal(e, e_ref)
+    _digest_check(
+        f"ozaki_split_row_c{C}", hashlib.sha256(got.view(torch.int16).numpy()).hexdigest()
+    )
+
+
 def test_device_split_falls_back(require_nki):
     A, B = inputs(130, 300, 70, seed=7)
     A[4] = 1e-310  # a subnormal row maximum: the host splits A

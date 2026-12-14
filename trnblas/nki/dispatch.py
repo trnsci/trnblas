@@ -4458,8 +4458,11 @@ if HAS_NKI:
             for c in nl.affine_range(CF):
                 _ozs_split_tile(_ozs_tile(xw, r0, n, c * W, W, W), rc, out, r0, c * W, W, k, W)
         if Cp - CF * W:
-            t = _ozs_tile(xw, r0, n, CF * W, C - CF * W, W)
-            _ozs_split_tile(t, rc, out, r0, CF * W, Cp - CF * W, k, W)
+            # The tail tile at its stored width, C - CF W rounded up to 128
+            # (#170), as in the split-col kernel (#168).
+            Wt = _ozs_col_width(C - CF * W)
+            t = _ozs_tile(xw, r0, n, CF * W, C - CF * W, Wt)
+            _ozs_split_tile(t, rc, out, r0, CF * W, Cp - CF * W, k, Wt)
 
     @nki.jit
     def _ozaki_split_kernel(xw, rcs):

@@ -96,6 +96,7 @@ def _pair_sym_inputs():
 
 # kernel id -> (kernel lookup on dispatch, example inputs matching the host wrappers)
 _SPLIT_COL_CS = (8, 520, 1000, 1024, 1030, 1206, 1536, 2047)
+_SPLIT_ROW_CS = (8, 520, 1030, 1206)
 
 _KERNELS = {
     **{
@@ -183,6 +184,16 @@ _KERNELS = {
         )
         for c in _SPLIT_COL_CS
     },
+    # The per-row split's column tail at its stored width (#170): one
+    # partial column tile (C=8), one full tile and a tail (520), two full
+    # tiles and a tail (1030, 1206). An odd row-tile count and a row tail.
+    **{
+        f"ozaki_split_row_c{c}": (
+            lambda d: d._ozaki_split_kernel,
+            lambda c=c: (_i32(3 * 128 + 5, 2 * c), _f32(4 * 128, 8)),
+        )
+        for c in _SPLIT_ROW_CS
+    },
     # Ozaki II prototype (#132): every family; K over several groups plus a
     # remainder, an odd M-tile count, an N tail; two M tiles (column split);
     # one tile. The CRT at 16 / 14 / 12 moduli with an N tail, and tiny.
@@ -252,6 +263,7 @@ _LNC2 = {
     "ozaki_split_col",
     "ozaki_split_col_narrow",
     *(f"ozaki_split_col_c{c}" for c in _SPLIT_COL_CS),
+    *(f"ozaki_split_row_c{c}" for c in _SPLIT_ROW_CS),
     *(k for k in _KERNELS if k.startswith("ozaki2_")),
 }
 
@@ -338,6 +350,47 @@ def test_split_col_lnc2_program_split(C, bodies, cols, monkeypatch):
         frontend=FrontendKind.TRACER,
     ).verify()
     assert (len(calls), sum(calls)) == (bodies, cols)
+
+
+@pytest.mark.parametrize(
+    "C,lnc,cols",
+    [
+        (8, 1, 512),
+        (520, 1, 2560),
+        (1030, 1, 4608),
+        (1206, 1, 5120),
+        (8, 2, 768),
+        (520, 2, 3840),
+        (1030, 2, 6912),
+        (1206, 2, 7680),
+    ],
+)
+def test_split_row_tail_width(C, lnc, cols, monkeypatch):
+    """#170: the per-row split kernel computes its column tail at the
+    stored width, C - 512 floor(C / 512) rounded up to 128, not 512. Tile
+    widths summed over the traced bodies, 389 rows: 4 row-tile bodies per
+    column tile at LNC=1, 3 per program at LNC=2 (the middle row tile and
+    the row tail in both). At 512 wide the tails gave 2048, 4096, 6144 and
+    6144 at LNC=1."""
+    from trnblas.nki import dispatch
+
+    widths = []
+    real = dispatch._ozs_split_tile
+
+    def counting(*a, **kw):
+        widths.append(a[7])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(dispatch, "_ozs_split_tile", counting)
+    source_to_mlir(
+        dispatch._ozaki_split_kernel,
+        _i32(3 * 128 + 5, 2 * C),
+        _f32(4 * 128, 8),
+        target="trn2",
+        lnc=lnc,
+        frontend=FrontendKind.TRACER,
+    ).verify()
+    assert sum(widths) == cols
 
 
 def test_every_kernel_is_covered():
