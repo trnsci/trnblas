@@ -4206,6 +4206,16 @@ if HAS_NKI:
         x0 = nl.program_id(0) * ((NT - per) * T) if n_prog > 1 else 0
         return x0, per, NT * T, n - NT * T
 
+    def _ozs_share(n, T):
+        """This program's share of the n // T full tiles of T in [0, n), with
+        no tile in two shares: (first, count, end of the shares). Every
+        program gets the same count, so the (n // T) % programs full tiles
+        from the end of the shares on are left over (#168)."""
+        n_prog = nl.num_programs() if nl.program_ndim() > 0 else 1
+        per = (n // T) // n_prog
+        x0 = nl.program_id(0) * (per * T) if n_prog > 1 else 0
+        return x0, per, per * n_prog * T
+
     @nki.jit
     def _ozaki_emax_kernel(xw):
         """Row maxima of the biased fp64 exponent field (#123): `xw` (R, 2C)
@@ -4546,8 +4556,9 @@ if HAS_NKI:
         `ozaki.split(X, k, per="col", pad=(128, 128))`, in X's layout (so B's
         are K-major as the GEMM kernel takes them). `rcs` (k, Cp) fp32 holds
         1003 + e_j in row 0 (padding columns any moderate value). At LNC=2
-        the programs split the column tiles when there are at least two full
-        ones (C >= 1024), else the row tiles (#166)."""
+        each program takes an equal share of the full column tiles, over all
+        the rows; the programs split the row tiles of the rest, a full tile
+        left over (an odd count) and the partial tail (#166, #168)."""
         R = xw.shape[0]
         C = xw.shape[1] // 2
         k = rcs.shape[0]
@@ -4558,21 +4569,24 @@ if HAS_NKI:
         if C <= W:
             _ozs_split_cols(xw, rcs, out, 0, C, Cp, k, W, _ozs_range(R, 128))
             return out
-        if C < 2 * W:
-            # One full column tile and a tail (#166): `_ozs_range(C, W)` gives
-            # every program both, so the programs split the row tiles instead.
-            # The same tile bodies, so the same digits; at LNC=1 this is the
-            # same row range (and trace) as below.
-            rows = _ozs_range(R, 128)
-        else:
-            RT = R // 128
-            rows = (0, RT, RT * 128, R - RT * 128)
-        c0, NCT, ct, tail = _ozs_range(C, W)
+        RT = R // 128
+        c0, NCT, cs = _ozs_share(C, W)
         if NCT:
             for c in nl.affine_range(NCT):
-                _ozs_split_cols(xw, rcs, out, c0 + c * W, W, W, k, W, rows)
-        if tail:
-            _ozs_split_cols(xw, rcs, out, ct, tail, Cp - ct, k, W, rows)
+                _ozs_split_cols(
+                    xw, rcs, out, c0 + c * W, W, W, k, W, (0, RT, RT * 128, R - RT * 128)
+                )
+        # The rest, split by row tiles (#166, #168): `_ozs_range(C, W)` would
+        # give an odd middle tile and the tail to every program over all the
+        # rows. Every element's digits are computed on their own, so the
+        # partition changes no bit. At LNC=1 there is no rest but the tail,
+        # and `rows` is every row tile, as above.
+        rows = _ozs_range(R, 128)
+        ct = (C // W) * W
+        for c in range(cs, ct, W):
+            _ozs_split_cols(xw, rcs, out, c, W, W, k, W, rows)
+        if C - ct:
+            _ozs_split_cols(xw, rcs, out, ct, C - ct, Cp - ct, k, W, rows)
         return out
 
     @nki.jit
