@@ -112,8 +112,14 @@ Properties:
   (520, 120295) × (120295, 1) took 152 ms on the Ozaki route against 35 ms in
   host fp64 on two threads, and (132, 470935) × (470935, 1) 407 ms against
   40 ms. The result is the host BLAS fp64 product on torch's host threads
-  (`OMP_NUM_THREADS`): at least as accurate as k = 8, not the Ozaki route's
-  bits, reproducible at a fixed thread count. `vector="ozaki"` (or
+  (`OMP_NUM_THREADS`), with the host BLAS's accuracy and bits (which can
+  depend on the thread count), not the Ozaki route's. The host error grows
+  with K; the Ozaki route's exact integer sums do not, but lose relative
+  precision on entries far below their row / column maximum. On those calls
+  ([#174](https://github.com/trnsci/trnblas/issues/174)) max |C − C_exact| /
+  (|A| |B|) was 1.2–1.8e-16 on the host against 0.07–0.31e-16 at k = 8 for
+  the long-K d = Bc^T pw (K = 120295, 470935), and 0.9–1.8e-16 against
+  5.8–14e-16 for J = Bc d (K = 66 to 520). `vector="ozaki"` (or
   `TRNBLAS_GEMM_FP64_VECTOR=ozaki`) keeps these products on the `scheme`
   route like any other shape, for A/B runs. Device-resident operands and
   min(M, N) > 1 are unaffected.

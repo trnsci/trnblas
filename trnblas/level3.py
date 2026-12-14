@@ -215,11 +215,17 @@ def gemm_fp64(
     build's (520, 120295) x (120295, 1) took 152 ms on the Ozaki route
     against 35 ms in host fp64 on two threads, and (132, 470935) x
     (470935, 1) 407 against 40 ms. The result is the host BLAS fp64
-    product, using torch's host threads (OMP_NUM_THREADS): at least as
-    accurate as slices=8, but not the Ozaki route's bits, and its bits are
-    the host BLAS's (reproducible at a fixed thread count). `vector="ozaki"`
-    keeps these calls on the `scheme` route like any other shape (for A/B
-    runs and tests). TRNBLAS_GEMM_FP64_VECTOR ("host" or "ozaki") sets the
+    product, using torch's host threads (OMP_NUM_THREADS), with the host
+    BLAS's accuracy, which is not the Ozaki route's: the host error grows
+    with K, while the Ozaki route's exact integer sums do not, but lose
+    relative precision on entries far below their row / column maximum. On
+    those DF-SCF calls (#174), max |C - C_exact| / (|A| |B|) was 1.2e-16 to
+    1.8e-16 on the host against 0.7e-17 to 3.1e-17 at slices=8 for d =
+    Bc^T pw (K = 120295 and 470935), and 0.9e-16 to 1.8e-16 against 5.8e-16
+    to 1.4e-15 for J = Bc d (K = 66 to 520). The bits are the host BLAS's,
+    not `ozaki.reference_gemm`'s, and can depend on the host thread count.
+    `vector="ozaki"` keeps these calls on the `scheme` route like any other
+    shape (for A/B runs and tests). TRNBLAS_GEMM_FP64_VECTOR ("host" or "ozaki") sets the
     default. Device operands, and min(M, N) > 1, are unaffected.
     """
     from .nki.dispatch import nki_gemm_fp64

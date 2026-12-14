@@ -19,8 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Trn2 (#173) the DF-SCF J build's (520, 120295) × (120295, 1) went from
   152 ms to 35 ms and (132, 470935) × (470935, 1) from 407 ms to 40 ms (two
   host threads), about a third of every alkane20 and three fifths of every
-  alkane40 ozaki8 iteration's `gemm_fp64` time. The results are host fp64:
-  at least as accurate as `slices=8`, but not the Ozaki route's bits.
+  alkane40 ozaki8 iteration's `gemm_fp64` time. The results are host fp64
+  BLAS products, with the host BLAS's accuracy and bits, not the Ozaki
+  route's: on those calls max |C − exact| / (|A||B|) was 1.2–1.8e-16 on the
+  host against 0.07–0.31e-16 at `slices=8` for the long-K d = Bc^T pw, and
+  0.9–1.8e-16 against 5.8–14e-16 for J = Bc d (#174).
   `vector="ozaki"` (new keyword, default `None`: `TRNBLAS_GEMM_FP64_VECTOR`,
   else `"host"`) keeps the 0.18 route for A/B runs. Device-resident operands
   and min(M, N) > 1 are unchanged.
