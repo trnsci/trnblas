@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#168). The digits are unchanged, bit for bit. On Trn2 at LNC=2, alkane10
   (31375, 1206) went from 32.2 ms to 20.9 ms and alkane20 (120295, 520) from
   61.4 ms to 42.1 ms; the alkane20 split-col pass from 217.2 ms to 197.7 ms.
+- `gemm_fp64` device split, per row (`_ozaki_split_kernel`): the partial
+  column tail was computed 512 wide whatever its width. The tail tile is now
+  its stored width (the tail rounded up to 128), as in the per-column kernel
+  (#170). The digits are unchanged, bit for bit. On Trn2 at LNC=2, alkane20
+  (120295, 520) per row went from 61.3 ms to 42.1 ms and (120295, 286) from
+  30.8 ms to 24.5 ms; one alkane20 DF-SCF iteration's device splits (emax and
+  split, every call) from 1027 ms to 946 ms.
 
 ### Changed
 
