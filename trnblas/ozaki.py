@@ -593,13 +593,13 @@ def _run_bands(da, db, k, M, N, mbs, nbs, kk, launch, device_combine, empty):
     `device_combine(parts, ea, eb, k, mr, N, out=...)` takes their (hi, lo)
     blocks where they are (on the device; the list of column blocks, in
     order, which it combines in launches of bounded width, #146) and writes
-    the band's float64 words into rows m0 .. m0 + mb + 127 of an int32
-    (Mp + 128, 2 N) buffer: the first mr rows of the band are the result
-    rows in place, the rest (padding and the band's 128 flag rows) are
-    overwritten by the next band. Bands run in order, so the result is
-    rows 0 .. M - 1 of the buffer, read as float64 with no copy (its storage
-    keeps Mp - M + 128 spare rows). A combine that returns other memory
-    (its host fallbacks) is copied into place."""
+    the band's float64 words into rows m0 .. of an int32 (Mp + 128, 2 N)
+    buffer: the first mr rows of the band are the result rows in place; the
+    rest, if written (padding and the band's 128 flag rows, which a large
+    band does not download, #177), are overwritten by the next band. Bands
+    run in order, so the result is rows 0 .. M - 1 of the buffer, read as
+    float64 with no copy. A combine that returns other memory (its host
+    fallbacks) is copied into place."""
     words = empty((da.xp + TILE_K, 2 * N), torch.int32)
     for m0, mb in mbs:
         mr = min(mb, M - m0)

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The `gemm_fp64` device combine downloads only what the host reads (#177):
+  each band's M live rows of float64 words and each combine launch's
+  Rp / 128 flag columns, when that saves at least
+  `fp64_kernels.LIVE_ROWS_MIN_BYTES` (8 MB; it costs one more small device
+  copy and download). Before, it always downloaded all Rp + 128 rows of the
+  launch output (the Rp - M padding rows and the 128 flag rows, each 2 N
+  words wide): for the DF-SCF Y = Lt sq calls, 81 of 256 rows (alkane20)
+  and 161 of 384 (alkane40) were results. The bits are unchanged (the same
+  words are copied).
+
 ## [0.19.0] - 2026-12-15
 
 ### Changed
