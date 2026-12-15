@@ -1291,6 +1291,13 @@ def combine_groups(widths, cols: int, rt: int) -> list[tuple[int, int, int, int]
     return [tuple(g) for g in groups]
 
 
+# Download only the live rows of a combine band (#177) when that saves at
+# least this many bytes: it takes one more device copy and download (the
+# flag columns), about 0.3-0.4 ms on Trn2, which a few MB of saved transfer
+# do not repay (the DF-SCF K = Ym^T Ym calls save 0.6-1.4 MB).
+LIVE_ROWS_MIN_BYTES = 8 << 20
+
+
 def _host_cat(parts) -> torch.Tensor:
     hs = [p.detach().to("cpu") for p in parts]
     return hs[0] if len(hs) == 1 else torch.cat(hs, dim=2)
@@ -1309,12 +1316,13 @@ def combine_bits_device(
     kernel's launches, in order). Rp is a multiple of 128; the blocks are on
     the device (on the host under `simulate`). The blocks are combined in
     launches of at most `cols` columns (`combine_cols()` by default; see
-    `COMBINE_COLS` and `combine_groups`). Only what the host reads is
-    downloaded (#177): the launches' M live rows of words, joined along N
-    on the device, and each launch's Rp / 128 flag columns, not the Rp - M
-    padding rows and the 128 flag rows at 2 N words each. `out`: optional
-    host int32 (>= M, 2 N) buffer whose first M rows receive the words
-    (pinned, reused)."""
+    `COMBINE_COLS` and `combine_groups`), and their words are joined along
+    N on the device and downloaded once. When that saves at least
+    `LIVE_ROWS_MIN_BYTES` (#177), only what the host reads comes down: the
+    M live rows of words and each launch's Rp / 128 flag columns, not the
+    Rp - M padding rows and the 128 flag rows at 2 N words each. `out`:
+    optional host int32 (>= Rp + 128, 2 N) buffer to download into (pinned,
+    reused); the result is a float64 view of its first M rows."""
     from .. import ozaki
 
     parts = list(hilo) if isinstance(hilo, (list, tuple)) else [hilo]
@@ -1345,20 +1353,28 @@ def combine_bits_device(
         hls.append(hl)
         outs.append(call("_fp64_ff_bits_kernel", hl, ea_t, eb_t, simulate=simulate))
     # Launch g's (Rp + 128, 2 w) output holds its words in rows 0 .. Rp - 1
-    # and its flags in out[Rp + p, t] (row 128 t + p), t < rt. Download the
-    # M live rows of words (the launches' side by side are the band's
-    # (M, 2 N) words) and the (128, rt) flag blocks, one per launch (#177).
-    if len(outs) == 1:
-        live, fl = outs[0][:M], outs[0][Rp : Rp + 128, :rt].contiguous()
-    else:
-        live = torch.cat([r[:M] for r in outs], dim=1)
-        fl = torch.cat([r[Rp : Rp + 128, :rt] for r in outs], dim=1)
-    host = live.to("cpu") if out is None else out[:M].copy_(live)
-    fh = fl.to("cpu").numpy()
-    C = host.numpy().view(np.float64)  # (M, N), a view: no copy
+    # and its flags in out[Rp + p, t] (row 128 t + p), t < rt; side by side,
+    # the launches' outputs are the band's (Rp + 128, 2 N) words, launch g's
+    # flags in columns 2 c0 .. 2 c0 + rt - 1.
+    if 8 * N * (Rp + 128 - M) >= LIVE_ROWS_MIN_BYTES:
+        # the M live rows of words, and the (128, rt) flag blocks (#177)
+        if len(outs) == 1:
+            live, fl = outs[0][:M], outs[0][Rp : Rp + 128, :rt].contiguous()
+        else:
+            live = torch.cat([r[:M] for r in outs], dim=1)
+            fl = torch.cat([r[Rp : Rp + 128, :rt] for r in outs], dim=1)
+        host = live.to("cpu") if out is None else out[:M].copy_(live)
+        fh = fl.to("cpu").numpy()
+        fcols = [range(g * rt, (g + 1) * rt) for g in range(len(groups))]
+    else:  # one download of everything
+        res = outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
+        host = res.to("cpu") if out is None else out[: Rp + 128].copy_(res)
+        fh = host.numpy()[Rp : Rp + 128]
+        fcols = [range(2 * c0, 2 * c0 + rt) for c0, _, _, _ in groups]
+    C = host.numpy()[:M].view(np.float64)  # (M, N), a view: no copy
     eA_, eB_ = np.asarray(eA), np.asarray(eB)
-    for g, ((c0, w, _, _), hl) in enumerate(zip(groups, hls, strict=True)):
-        flags = fh[:, g * rt : (g + 1) * rt].T.reshape(-1)[:M]
+    for (c0, w, _, _), hl, fc in zip(groups, hls, fcols, strict=True):
+        flags = fh[:, fc.start : fc.stop].T.reshape(-1)[:M]
         bad = np.nonzero(flags)[0]
         if len(bad):
             sub = hl.to("cpu")[:, torch.from_numpy(bad)]

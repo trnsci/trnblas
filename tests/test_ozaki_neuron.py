@@ -302,6 +302,37 @@ def test_device_combine_wide_n(require_nki, monkeypatch, N):
     _digest_check(f"ozaki_wide_{M}x{K}x{N}", hashlib.sha256(dev.numpy().tobytes()).hexdigest())
 
 
+
+def test_device_combine_live_rows(require_nki, monkeypatch):
+    """#177: a band whose padding and flag rows are most of its launch output
+    (M = 130 of Rp + 128 = 384 rows, N = 9000: three combine launches)
+    downloads only the live rows and the flag columns. Flagged rows in both
+    row tiles are recombined on the host; the bits equal the host combine's
+    and `reference_gemm`'s (a failed combine raises here)."""
+    from trnblas.nki import fp64_kernels
+
+    M, K, N = 130, 700, 9000
+    assert 8 * N * (256 + 128 - M) >= fp64_kernels.LIVE_ROWS_MIN_BYTES
+    monkeypatch.setattr(D, "_OZ_COMBINE_STRICT", True)
+    A, B = inputs(M, K, N, seed=12)
+    A[3] *= 1e300
+    A[129] *= 1e300
+    B[:, 8] *= 1e10  # C[3, 8] and C[129, 8] overflow
+    A[4] *= 1e-300
+    B[:, 9] *= 1e-12  # C[4, 9] is subnormal
+    with np.errstate(all="ignore"):
+        dev = trnblas.gemm_fp64(A, B)
+        monkeypatch.setattr(D, "_OZ_DEVICE_COMBINE", False)
+        host = trnblas.gemm_fp64(A, B)
+        ref = ozaki.reference_gemm(A, B, 8)
+    assert torch.equal(dev.view(torch.int64), host.view(torch.int64))
+    assert torch.equal(dev.view(torch.int64), ref.view(torch.int64))
+    assert dev[3, 8].isinf() and dev[129, 8].isinf() and 0 < dev[4, 9].abs() < 2.2e-308
+    _digest_check(
+        f"ozaki_device_combine_live_{M}x{K}x{N}",
+        hashlib.sha256(dev.numpy().tobytes()).hexdigest(),
+    )
+
 def test_device_combine_time(require_nki, monkeypatch):
     """End to end at 4096^3 (k = 8), device combine against the host combine
     (printed; the full timing table is `scripts/probe_ozaki2.py e2e`). The
