@@ -884,14 +884,28 @@ def test_oz_tiles_are_the_blocks(kmajor):
 
 def test_plan_launch_volume():
     """`plan` with max_volume: launches of a small M x K block are wider than
-    max_n, in multiples of it, up to max_volume / (Mb Kb) columns; large M x K
-    blocks and `plan` without it are unchanged."""
-    V, n = ozaki.LAUNCH_VOLUME, ozaki.LAUNCH_N
+    max_n, in multiples of it, up to max_volume / (Mb Kb) columns and at most
+    max_wide; large M x K blocks and `plan` without it are unchanged."""
+    V, W, n = ozaki.LAUNCH_VOLUME, ozaki.LAUNCH_N_WIDE, ozaki.LAUNCH_N
     # the DF-SCF Y calls: alkane20 (Mp 128, Kp 512), alkane40 (256, 1024)
-    _, _, nb = ozaki.plan(128, 512, 254800, 8, max_volume=V)
-    assert [w for _, w in nb[:-1]] == [32768] * 7 and nb[-1] == (229376, 25424)
+    _, _, nb = ozaki.plan(128, 512, 254800, 8, max_volume=V, max_wide=W)
+    assert [w for _, w in nb[:-1]] == [4096] * 62 and nb[-1] == (253952, 848)
+    _, _, nb = ozaki.plan(256, 1024, 128040, 8, max_volume=V, max_wide=W)
+    assert [w for _, w in nb[:-1]] == [4096] * 31 and nb[-1] == (126976, 1064)
+    # no cap (max_wide None or <= 0): the volume alone
+    for cap in (None, 0):
+        _, _, nb = ozaki.plan(128, 512, 254800, 8, max_volume=V, max_wide=cap)
+        assert [w for _, w in nb[:-1]] == [32768] * 7 and nb[-1] == (229376, 25424)
     _, _, nb = ozaki.plan(256, 1024, 128040, 8, max_volume=V)
     assert {w for _, w in nb[:-1]} == {8192} and len(nb) == 16
+    # a cap that is not a multiple of max_n rounds down to one; below max_n: max_n
+    _, _, nb = ozaki.plan(128, 512, 254800, 8, max_volume=V, max_wide=5000)
+    assert {w for _, w in nb[:-1]} == {4096}
+    _, _, nb = ozaki.plan(128, 512, 254800, 8, max_volume=V, max_wide=100)
+    assert {w for _, w in nb[:-1]} == {n}
+    # the volume still bounds a mid-size block under the cap: 1024 x 1024 -> 2048
+    _, _, nb = ozaki.plan(1024, 1024, 9000, 8, max_volume=V, max_wide=W)
+    assert {w for _, w in nb[:-1]} == {2048}
     # K = Ym^T Ym (Mp 512, Kp 42240): one launch either way
     assert ozaki.plan(512, 42240, 490, 8, max_volume=V) == ozaki.plan(512, 42240, 490, 8)
     _, _, nb = ozaki.plan(1024, 4096, 9000, 8, max_volume=V)  # 1024 x 4096: max_n
@@ -901,6 +915,16 @@ def test_plan_launch_volume():
     # the block bytes stay within `limit`
     _, _, nb = ozaki.plan(128, 512, 254800, 8, limit=1 << 26, max_volume=V)
     assert max(w for _, w in nb) * 512 * 2 * 8 <= 1 << 26
+
+
+@pytest.mark.parametrize("env,want", [(None, 4096), ("8192", 8192), ("0", 0)])
+def test_launch_cols_env(monkeypatch, env, want):
+    """`_oz_launch_cols`: TRNBLAS_OZAKI_LAUNCH_COLS, else LAUNCH_N_WIDE."""
+    if env is None:
+        monkeypatch.delenv("TRNBLAS_OZAKI_LAUNCH_COLS", raising=False)
+    else:
+        monkeypatch.setenv("TRNBLAS_OZAKI_LAUNCH_COLS", env)
+    assert dispatch._oz_launch_cols() == want
 
 
 @pytest.mark.parametrize(
@@ -942,6 +966,24 @@ def test_launch_views_route_matches_reference(native_reference, monkeypatch, M, 
     else:  # B not K-major: 2048-column blocks cut from one restack, as before
         assert [c[1][2] for c in native_reference] == [2048] * 4 + [808]
         assert all(c[3] for c in native_reference) and len(tiles) == 1
+
+
+@pytest.mark.parametrize(
+    "cols,want", [(None, [4096, 4096, 808]), ("0", [9000]), ("2048", [2048] * 4 + [808])]
+)
+def test_launch_views_width_cap(native_reference, monkeypatch, cols, want):
+    """The views route's launches are at most LAUNCH_N_WIDE columns
+    (TRNBLAS_OZAKI_LAUNCH_COLS; 0: the volume alone, one 9000-column launch
+    here), the same bits at any width."""
+    monkeypatch.setattr(dispatch, "_OZ_LAUNCH_VIEWS", True)
+    if cols is None:
+        monkeypatch.delenv("TRNBLAS_OZAKI_LAUNCH_COLS", raising=False)
+    else:
+        monkeypatch.setenv("TRNBLAS_OZAKI_LAUNCH_COLS", cols)
+    A, B = _inputs(81, 490, 9000, seed=571)
+    C = trnblas.gemm_fp64(A, B)
+    assert torch.equal(C, ozaki.reference_gemm(A, B, 8))
+    assert [c[1][2] for c in native_reference] == want
 
 
 def test_launch_views_off_is_the_019_blocking(native_reference, monkeypatch):

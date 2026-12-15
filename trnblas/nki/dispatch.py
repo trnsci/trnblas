@@ -806,12 +806,13 @@ _OZ_RESIDENT_BYTES = 1 << 31
 # Launch views (#178). A resident K-major operand with one K block, cut into
 # several launch blocks, is passed to the kernel as strided column views of
 # its digit stack: no block is copied (no `_oz_tiles` restack: 2.09 GB for
-# the DF-SCF Y call at alkane20, 22 ms, and 32 ms at alkane40), and the
-# device route lets launches of small M x K products be wider
-# (`ozaki.LAUNCH_VOLUME`). The kernel reads the same digits, so the bits do
-# not change. Each distinct view is its own kernel build (the view's offset
-# is part of it): on Trn2 about 1-5 s once per (shape, offset) when nothing
-# is cached, about 0.02 s from a warm NKI trace cache.
+# the DF-SCF Y call at alkane20, 22 ms, and 29 ms at alkane40), and the
+# device route lets launches of small M x K products be wider, up to
+# `ozaki.LAUNCH_N_WIDE` columns (`ozaki.LAUNCH_VOLUME`; `_oz_launch_cols`).
+# The kernel reads the same digits, so the bits do not change. A process
+# traces each view shape once (its time grows with the launch), and each
+# view offset is its own compiled kernel: compiled once per machine (kept in
+# the compile cache), loaded once per process (about 10 ms each on Trn2).
 # TRNBLAS_OZAKI_LAUNCH_VIEWS=0 restores launches of at most LAUNCH_N columns
 # cut from one restacked copy.
 _OZ_LAUNCH_VIEWS = os.environ.get("TRNBLAS_OZAKI_LAUNCH_VIEWS", "1").strip().lower() not in (
@@ -820,6 +821,15 @@ _OZ_LAUNCH_VIEWS = os.environ.get("TRNBLAS_OZAKI_LAUNCH_VIEWS", "1").strip().low
     "no",
     "off",
 )
+
+
+def _oz_launch_cols() -> int:
+    """Widest launch of the views route: TRNBLAS_OZAKI_LAUNCH_COLS, else
+    `ozaki.LAUNCH_N_WIDE` (0 or less: no cap but `ozaki.LAUNCH_VOLUME`)."""
+    from .. import ozaki
+
+    v = os.environ.get("TRNBLAS_OZAKI_LAUNCH_COLS", "").strip()
+    return int(v) if v else ozaki.LAUNCH_N_WIDE
 
 
 def _oz_tiles(blk: torch.Tensor, kmajor: bool, k0: int, kb: int, w: int, nt: int):
@@ -1125,6 +1135,7 @@ def nki_gemm_fp64(A: torch.Tensor, B: torch.Tensor, slices: int) -> torch.Tensor
             split_ab=_ozaki_split_ab(dev),
             device_combine=comb,
             max_volume=ozaki.LAUNCH_VOLUME if _OZ_LAUNCH_VIEWS else None,
+            max_wide=_oz_launch_cols(),
         )
     except _OzNonFinite:
         return torch.matmul(A, B)

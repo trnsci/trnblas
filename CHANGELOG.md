@@ -9,22 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `gemm_fp64` launches small-K products in fewer, wider launches on views
-  (#178). A resident K-major operand with one K block is passed to the
-  Ozaki kernel as strided column views of its digit stack. There is no
+- `gemm_fp64` launches small-K products on views, in fewer and wider
+  launches (#178). A resident K-major operand with one K block is passed to
+  the Ozaki kernel as strided column views of its digit stack. There is no
   `_oz_tiles` restack: for the DF-SCF Y = Lt sq call that copy was 2.09 GB
-  and took 22 ms at alkane20, and 29-32 ms at alkane40.
-  - Launches of small M x K blocks are up to `ozaki.LAUNCH_VOLUME / (Mb Kb)`
-    columns wide (2^31, in multiples of `LAUNCH_N`), not `LAUNCH_N` = 1024.
-    The Y calls then take 8 / 16 launches, not 249 / 126.
+  and took 22 ms at alkane20 and 29 ms at alkane40.
+  - Launches of small M x K blocks are up to `ozaki.LAUNCH_N_WIDE` = 4096
+    columns wide, not `LAUNCH_N` = 1024. The width is in multiples of
+    `LAUNCH_N`, and also at most `ozaki.LAUNCH_VOLUME` / (Mb Kb). The Y
+    calls then take 63 / 32 launches, not 249 / 126, and each launch is one
+    combine launch.
+  - On Trn2 the full-chunk Y call went from 280.8 to 252.1 ms at alkane20,
+    and from 255.6 to 225.3 ms at alkane40.
   - The bits are unchanged: the kernel reads the same digits, and blocks are
     column-local.
-  - Each distinct view is its own kernel build, once per (shape, offset). On
-    Trn2 that is 1-5 s when nothing is cached and about 0.02 s from a warm
-    NKI trace cache. Later processes reuse the compiled kernels, so the first
-    call per process costs about 3-5 s more with the trace cache off.
-  - `TRNBLAS_OZAKI_LAUNCH_VIEWS=0` restores the 0.19 blocking.
-  - `ozaki.plan` and `ozaki.run` take an optional `max_volume`.
+  - Why the cap: a process traces each launch shape once, NKI's trace cache
+    is off by default, and the trace time grows with the launch.
+    - At 4096 columns, the first call of a process spent 0.8 s more on
+      kernel traces at alkane20 and 1.6 s more at alkane40.
+    - Uncapped (32768 / 8192 columns), it spent 8.7 s / 4.6 s more, for a
+      call 14 / 6 ms shorter than at 4096.
+  - Each view offset is a compiled kernel of its own: compiled once per
+    machine and loaded once per process.
+  - `TRNBLAS_OZAKI_LAUNCH_COLS` sets the cap; 0 leaves the volume bound
+    alone, which suits a warm trace cache. `TRNBLAS_OZAKI_LAUNCH_VIEWS=0`
+    restores the 0.19 blocking.
+  - `ozaki.plan` and `ozaki.run` take optional `max_volume` and `max_wide`.
 
 ## [0.19.0] - 2026-12-15
 

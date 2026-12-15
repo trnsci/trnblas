@@ -248,10 +248,9 @@ class TestOzakiSimulator:
         """#146: N = 24577 (past the old ~24k SBUF limit of the combine)
         with the default launch blocks, a flagged row; bitwise
         `reference_gemm`. The 0.19 blocking: 1024-column Ozaki launches cut
-        from one stacked copy of B, the combine in 4096-column launches.
-        Launch views (#178): one 24577-column Ozaki launch on B itself, so
-        the combine is one launch of its own (a block wider than
-        COMBINE_COLS)."""
+        from one stacked copy of B. Launch views (#178): 4096-column launches
+        (LAUNCH_N_WIDE) on views of B. Either way the combine runs in
+        4096-column launches."""
         import numpy as np
 
         from trnblas import gemm_fp64, ozaki
@@ -278,10 +277,7 @@ class TestOzakiSimulator:
             ref = ozaki.reference_gemm(A, B, 2)
         assert torch.equal(C.view(torch.int64), ref.view(torch.int64))
         assert C[3, 8].isinf()
-        if views:
-            assert calls == [(2, 256, 24577)]
-        else:  # 6 * 4096 + 1: tail of 1 col, rt = 2
-            assert calls == [(2, 256, 4096)] * 6 + [(2, 256, 1)]
+        assert calls == [(2, 256, 4096)] * 6 + [(2, 256, 1)]  # 6 * 4096 + 1: tail of 1 col, rt = 2
 
 
 class TestOzakiDeviceSplitSim:
