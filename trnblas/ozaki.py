@@ -481,6 +481,12 @@ SWAP_N = 512
 # one NEFF serves every M and N of a given (slices, K).
 LAUNCH_M = 1024
 LAUNCH_N = 1024
+# With `max_volume` (the device route, #178), a launch of a small M x K block
+# may be wider than max_n: up to max_volume / (Mb Kb) columns, in multiples of
+# max_n, so Mb Kb Nb (what the compile time follows) stays at the level of a
+# 1024 x 2048 x 1024 launch. The DF-SCF Y call (Mb 128, Kp 512 at alkane20;
+# 256, 1024 at alkane40) then takes 8 / 16 launches, not 249 / 126.
+LAUNCH_VOLUME = 1 << 31
 
 
 def plan(
@@ -491,21 +497,26 @@ def plan(
     limit: int = BLOCK_BYTES,
     max_m: int = LAUNCH_M,
     max_n: int = LAUNCH_N,
+    max_volume: int | None = None,
 ):
     """Launch blocks (m_blocks, k_blocks, n_blocks), each [(start, size)].
 
-    Each launch has at most max_m x max_n outputs, and its operand bytes,
-    2 k Kb Mb (A^T slices) and 2 k Kb Nb (B slices), and result bytes, 8 Mb Nb,
-    stay within `limit`. M and N blocks change nothing in the arithmetic. K
-    blocks (only when one 128-row M tile times all of K would not fit, K > ~1M
-    at k = 8) are separate (hi, lo) results summed in fp64 on the host, in
-    order.
+    Each launch has at most max_m x max_n outputs (with `max_volume`, at most
+    max(max_n, max_volume / (Mb Kb)) columns, in multiples of max_n), and its
+    operand bytes, 2 k Kb Mb (A^T slices) and 2 k Kb Nb (B slices), and result
+    bytes, 8 Mb Nb, stay within `limit`. M and N blocks change nothing in the
+    arithmetic. K blocks (only when one 128-row M tile times all of K would
+    not fit, K > ~1M at k = 8) are separate (hi, lo) results summed in fp64 on
+    the host, in order.
     """
     k = check_slices(slices)
     cap = limit // (2 * k)  # elements per slice-stack operand
     Kb = Kp if Kp * 1024 <= cap else max(TILE_K, (cap // 1024) // TILE_K * TILE_K)
     Mb = max(TILE_K, min(Mp, max_m // TILE_K * TILE_K, (cap // Kb) // TILE_K * TILE_K))
-    Nb = max(1, min(N, max_n, cap // Kb))
+    wide = max_n
+    if max_volume:
+        wide = max(max_n, max_volume // (Mb * Kb) // max_n * max_n)
+    Nb = max(1, min(N, wide, cap // Kb))
     if 8 * Mb * Nb > limit:
         Nb = max(1, min(Nb, limit // (8 * Mb)))
     return _blocks(Mp, Mb), _blocks(Kp, Kb), _blocks(N, Nb)
@@ -522,6 +533,7 @@ def run(
     max_n: int = LAUNCH_N,
     split_ab=None,
     device_combine=None,
+    max_volume: int | None = None,
 ) -> torch.Tensor:
     """C = A @ B in fp64 by Ozaki splitting. A (M, K) and B (K, N) are finite
     fp64 on the host. `launch(da, db, (m0, mb), (k0, kb), (n0, nb)) ->
@@ -537,7 +549,8 @@ def run(
     `fp64_kernels.combine_bits_device`, #125) replaces `combine` with the
     same bits, band by band of output rows (`_run_bands`; it gets each
     band's (hi, lo) as the list of its N blocks). Products with several K
-    blocks, or a band too large for one launch, keep `combine`."""
+    blocks, or a band too large for one launch, keep `combine`.
+    `max_volume`: wider launches of small M x K blocks (`plan`, #178)."""
     k = check_slices(slices)
     M, K = A.shape
     N = B.shape[1]
@@ -551,7 +564,7 @@ def run(
     swap = N < SWAP_N and M > N
     if swap:  # C^T = B^T A^T: B's slices are the first operand
         da, db, M, N = db, da, N, M
-    mbs, kbs, nbs = plan(da.xp, da.kp, N, k, limit, max_m, max_n)
+    mbs, kbs, nbs = plan(da.xp, da.kp, N, k, limit, max_m, max_n, max_volume)
     if device_combine is not None and bands_fit(mbs, kbs, N, limit):
         Ct = _run_bands(da, db, k, M, N, mbs, nbs, kbs[0], launch, device_combine, empty)
         if not swap:

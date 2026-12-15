@@ -803,6 +803,25 @@ _OZ_RESIDENT_BYTES = 1 << 31
 # last block, at an offset fixed by the shape, takes a copy of its own.
 
 
+# Launch views (#178). A resident K-major operand with one K block, cut into
+# several launch blocks, is passed to the kernel as strided column views of
+# its digit stack: no block is copied (no `_oz_tiles` restack: 2.09 GB for
+# the DF-SCF Y call at alkane20, 22 ms, and 32 ms at alkane40), and the
+# device route lets launches of small M x K products be wider
+# (`ozaki.LAUNCH_VOLUME`). The kernel reads the same digits, so the bits do
+# not change. Each distinct view is its own kernel build (the view's offset
+# is part of it): on Trn2 about 1-5 s once per (shape, offset) when nothing
+# is cached, about 0.02 s from a warm NKI trace cache.
+# TRNBLAS_OZAKI_LAUNCH_VIEWS=0 restores launches of at most LAUNCH_N columns
+# cut from one restacked copy.
+_OZ_LAUNCH_VIEWS = os.environ.get("TRNBLAS_OZAKI_LAUNCH_VIEWS", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+
 def _oz_tiles(blk: torch.Tensor, kmajor: bool, k0: int, kb: int, w: int, nt: int):
     """The first nt blocks of width w of `blk` (K rows k0 .. k0 + kb - 1),
     K-major, as one contiguous (nt, k, kb, w) tensor: one device copy."""
@@ -852,10 +871,12 @@ def _oz_device_block(dg, cache: dict, key: str, kk, xx) -> torch.Tensor:
     if key not in cache:
         cache[key] = _to_device(full.contiguous())[0][0]
     blk = cache[key]
+    # A's blocks cover its padded rows (`ozaki.plan`), B's its N columns
+    ext = dg.xp if key == "a" else min(dg.xp, len(dg.e))
+    if _OZ_LAUNCH_VIEWS and dg.kmajor and kb == blk.shape[1] and xb < ext:
+        return blk[:, :, x0 : x0 + xb]  # a strided view: no copy (#178)
     tk = (key, "tiles", k0, kb)
     if tk not in cache and x0 == 0 and xb < dg.xp:
-        # A's blocks cover its padded rows (`ozaki.plan`), B's its N columns
-        ext = dg.xp if key == "a" else min(dg.xp, len(dg.e))
         cache[tk] = (xb, _oz_tiles(blk, dg.kmajor, k0, kb, xb, max(1, ext // xb)))
     if tk in cache:
         w, tiles = cache[tk]
@@ -1103,6 +1124,7 @@ def nki_gemm_fp64(A: torch.Tensor, B: torch.Tensor, slices: int) -> torch.Tensor
             max_n=ozaki.LAUNCH_N,
             split_ab=_ozaki_split_ab(dev),
             device_combine=comb,
+            max_volume=ozaki.LAUNCH_VOLUME if _OZ_LAUNCH_VIEWS else None,
         )
     except _OzNonFinite:
         return torch.matmul(A, B)

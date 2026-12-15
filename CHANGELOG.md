@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `gemm_fp64` launches small-K products in fewer, wider launches on views
+  (#178). A resident K-major operand with one K block is passed to the
+  Ozaki kernel as strided column views of its digit stack. There is no
+  `_oz_tiles` restack: for the DF-SCF Y = Lt sq call that copy was 2.09 GB
+  and took 22 ms at alkane20, and 29-32 ms at alkane40.
+  - Launches of small M x K blocks are up to `ozaki.LAUNCH_VOLUME / (Mb Kb)`
+    columns wide (2^31, in multiples of `LAUNCH_N`), not `LAUNCH_N` = 1024.
+    The Y calls then take 8 / 16 launches, not 249 / 126.
+  - The bits are unchanged: the kernel reads the same digits, and blocks are
+    column-local.
+  - Each distinct view is its own kernel build, once per (shape, offset). On
+    Trn2 that is 1-5 s when nothing is cached and about 0.02 s from a warm
+    NKI trace cache. Later processes reuse the compiled kernels, so the first
+    call per process costs about 3-5 s more with the trace cache off.
+  - `TRNBLAS_OZAKI_LAUNCH_VIEWS=0` restores the 0.19 blocking.
+  - `ozaki.plan` and `ozaki.run` take an optional `max_volume`.
+
 ## [0.19.0] - 2026-12-15
 
 ### Changed
