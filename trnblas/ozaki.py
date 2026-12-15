@@ -593,25 +593,22 @@ def _run_bands(da, db, k, M, N, mbs, nbs, kk, launch, device_combine, empty):
     `device_combine(parts, ea, eb, k, mr, N, out=...)` takes their (hi, lo)
     blocks where they are (on the device; the list of column blocks, in
     order, which it combines in launches of bounded width, #146) and writes
-    the band's float64 words into rows m0 .. m0 + mb + 127 of an int32
-    (Mp + 128, 2 N) buffer: the first mr rows of the band are the result
-    rows in place, the rest (padding and the band's 128 flag rows) are
-    overwritten by the next band. Bands run in order, so the result is
-    rows 0 .. M - 1 of the buffer, read as float64 with no copy (its storage
-    keeps Mp - M + 128 spare rows). A combine that returns other memory
-    (its host fallbacks) is copied into place."""
-    words = empty((da.xp + TILE_K, 2 * N), torch.int32)
+    the band's mr result rows of float64 words into rows m0 .. m0 + mr - 1
+    of an int32 (M, 2 N) buffer (it downloads only the live rows, #177), so
+    the result is the buffer read as float64 with no copy. A combine that
+    returns other memory (its host fallbacks) is copied into place."""
+    words = empty((M, 2 * N), torch.int32)
     for m0, mb in mbs:
         mr = min(mb, M - m0)
         if mr <= 0:
             continue
         parts = [launch(da, db, (m0, mb), kk, nn) for nn in nbs]
-        dest = words[m0 : m0 + mb + TILE_K]
+        dest = words[m0 : m0 + mr]
         got = device_combine(parts, da.e[m0 : m0 + mr], db.e[:N], k, mr, N, out=dest)
-        rows = dest[:mr].view(torch.float64)
+        rows = dest.view(torch.float64)
         if got.data_ptr() != rows.data_ptr():
             rows.copy_(got)
-    return words[:M].view(torch.float64)
+    return words.view(torch.float64)
 
 
 def host_blocks(da: Digits, db: Digits, m, kk, n):

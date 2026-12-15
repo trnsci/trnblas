@@ -749,7 +749,61 @@ def test_run_bands_writes_in_place():
 
     C = ozaki.run(A, B, 4, ozaki.reference_launch, max_m=128, max_n=256, device_combine=comb)
     assert torch.equal(C, ozaki.reference_gemm(A, B, 4, max_m=128, max_n=256))
-    assert C.untyped_storage().nbytes() == 8 * (384 + 128) * 700
+    assert C.untyped_storage().nbytes() == 8 * 300 * 700  # the live rows only (#177)
+
+
+class _DeviceOut(torch.Tensor):
+    """CPU stand-in for the combine kernel's device output: records the shape
+    of every copy out of it (`to`, `copy_`), i.e. what would be downloaded."""
+
+    copies: list = []
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        name = getattr(func, "__name__", "")
+        if name in ("to", "copy_"):
+            cls.copies.append(tuple((args[0] if name == "to" else args[1]).shape))
+        out = super().__torch_function__(func, types, args, kwargs or {})
+        if name in ("to", "copy_") and isinstance(out, torch.Tensor):
+            return out.as_subclass(torch.Tensor)
+        return out
+
+
+@pytest.mark.parametrize("cols,launches", [(0, 1), (128, 3)])
+@pytest.mark.parametrize("with_out", [True, False])
+def test_device_combine_downloads_live_rows(cols, launches, with_out, monkeypatch):
+    """#177: the device combine downloads the M live rows of words and each
+    launch's flag columns, not its Rp + 128 rows; the bits equal
+    `ozaki.combine`, flagged rows (recombined on the host) included, and a
+    host buffer's rows past M are not written."""
+    rng = np.random.default_rng(3)
+    R, N, M = 384, 300, 290  # rt = 3 row tiles, 94 padding rows
+    hi = np.ldexp(np.round(rng.standard_normal((R, N)) * 2.0**30), rng.integers(0, 40, (R, N)))
+    hi = hi.astype(np.float32)
+    lo = np.round(hi.astype(np.float64) * rng.standard_normal((R, N)) * 2.0**-26)
+    hilo = torch.from_numpy(np.stack([hi, lo.astype(np.float32)]))
+    eA = rng.integers(-300, 300, R)
+    eB = rng.integers(-300, 300, N)
+    eA[5], eA[6] = 1000, -1000  # overflow and gradual underflow: flagged rows
+    parts = [hilo[:, :, 0:128].contiguous(), hilo[:, :, 128:256].contiguous(), hilo[:, :, 256:]]
+    monkeypatch.setattr(
+        fp64_kernels,
+        "call",
+        lambda name, *ts, simulate=False: torch.from_numpy(
+            fp64.ff_bits_kernel_reference(*ts)
+        ).as_subclass(_DeviceOut),
+    )
+    monkeypatch.setattr(_DeviceOut, "copies", [])
+    buf = torch.full((M + 7, 2 * N), -1, dtype=torch.int32) if with_out else None
+    with np.errstate(all="ignore"):
+        got = fp64_kernels.combine_bits_device(parts, eA, eB, 8, M, N, out=buf, cols=cols)
+        ref = ozaki.combine(hilo, eA, eB, 8, M, N)
+    assert type(got) is torch.Tensor and got.shape == (M, N)
+    assert torch.equal(got.view(torch.int64), ref.view(torch.int64))
+    assert _DeviceOut.copies == [(M, 2 * N), (128, 3 * launches)]
+    if with_out:
+        assert got.data_ptr() == buf.data_ptr()
+        assert (buf[M:] == -1).all()
 
 
 # ── wide products (#146) ─────────────────────────────────────────────────────

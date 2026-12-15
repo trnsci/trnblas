@@ -1309,9 +1309,12 @@ def combine_bits_device(
     kernel's launches, in order). Rp is a multiple of 128; the blocks are on
     the device (on the host under `simulate`). The blocks are combined in
     launches of at most `cols` columns (`combine_cols()` by default; see
-    `COMBINE_COLS` and `combine_groups`), and the launches' words are joined
-    along N on the device and downloaded once. `out`: optional host int32
-    (Rp + 128, 2 N) buffer to download into (pinned, reused)."""
+    `COMBINE_COLS` and `combine_groups`). Only what the host reads is
+    downloaded (#177): the launches' M live rows of words, joined along N
+    on the device, and each launch's Rp / 128 flag columns, not the Rp - M
+    padding rows and the 128 flag rows at 2 N words each. `out`: optional
+    host int32 (>= M, 2 N) buffer whose first M rows receive the words
+    (pinned, reused)."""
     from .. import ozaki
 
     parts = list(hilo) if isinstance(hilo, (list, tuple)) else [hilo]
@@ -1341,15 +1344,21 @@ def combine_bits_device(
         eb_t = torch.from_numpy(np.ascontiguousarray(eb[:, c0 : c0 + w])).to(dev)
         hls.append(hl)
         outs.append(call("_fp64_ff_bits_kernel", hl, ea_t, eb_t, simulate=simulate))
-    # one download: the launches' (Rp + 128, 2 w) words side by side are the
-    # band's (Rp + 128, 2 N) words, launch g's flags in columns 2 c0 .. 2 c0 + rt - 1
-    res = outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
-    host = res.to("cpu") if out is None else out.copy_(res)
-    o = host.numpy()
-    C = o[:Rp].view(np.float64)[:M]  # a view: no copy
+    # Launch g's (Rp + 128, 2 w) output holds its words in rows 0 .. Rp - 1
+    # and its flags in out[Rp + p, t] (row 128 t + p), t < rt. Download the
+    # M live rows of words (the launches' side by side are the band's
+    # (M, 2 N) words) and the (128, rt) flag blocks, one per launch (#177).
+    if len(outs) == 1:
+        live, fl = outs[0][:M], outs[0][Rp : Rp + 128, :rt].contiguous()
+    else:
+        live = torch.cat([r[:M] for r in outs], dim=1)
+        fl = torch.cat([r[Rp : Rp + 128, :rt] for r in outs], dim=1)
+    host = live.to("cpu") if out is None else out[:M].copy_(live)
+    fh = fl.to("cpu").numpy()
+    C = host.numpy().view(np.float64)  # (M, N), a view: no copy
     eA_, eB_ = np.asarray(eA), np.asarray(eB)
-    for (c0, w, _, _), hl in zip(groups, hls, strict=True):
-        flags = o[Rp : Rp + 128, 2 * c0 : 2 * c0 + rt].T.reshape(-1)[:M]
+    for g, ((c0, w, _, _), hl) in enumerate(zip(groups, hls, strict=True)):
+        flags = fh[:, g * rt : (g + 1) * rt].T.reshape(-1)[:M]
         bad = np.nonzero(flags)[0]
         if len(bad):
             sub = hl.to("cpu")[:, torch.from_numpy(bad)]
