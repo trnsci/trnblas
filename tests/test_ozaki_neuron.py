@@ -113,6 +113,24 @@ def test_vector_placement(require_nki, monkeypatch):
     assert Cd.device.type == "neuron" and torch.equal(Cd.cpu(), ref)
 
 
+def test_launch_views_bitwise(require_nki, monkeypatch):
+    """#178: the Y-like product (small M x K, wide N) launched as strided views
+    of B's digit stack, in 2048-column launches, is bitwise `reference_gemm`
+    and the 0.19 blocking (TRNBLAS_OZAKI_LAUNCH_VIEWS=0)."""
+    A, B = inputs(81, 490, 9000, seed=21)
+    monkeypatch.setattr(ozaki, "LAUNCH_VOLUME", 128 * 512 * 2048)
+    monkeypatch.setattr(D, "_OZ_LAUNCH_VIEWS", True)
+    views = trnblas.gemm_fp64(A, B)
+    monkeypatch.setattr(D, "_OZ_LAUNCH_VIEWS", False)
+    blocks = trnblas.gemm_fp64(A, B)
+    ref = ozaki.reference_gemm(A, B, 8)
+    assert torch.equal(views.view(torch.int64), ref.view(torch.int64))
+    assert torch.equal(blocks.view(torch.int64), ref.view(torch.int64))
+    _digest_check(
+        "ozaki_launch_views_81x490x9000", hashlib.sha256(views.numpy().tobytes()).hexdigest()
+    )
+
+
 def test_transposed_operands(require_nki):
     A, B = inputs(300, 700, 260, seed=4)
     ref = ozaki.reference_gemm(A, B, 8)

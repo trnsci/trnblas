@@ -242,12 +242,15 @@ class TestOzakiSimulator:
         assert torch.equal(C.view(torch.int64), ref.view(torch.int64))
         assert C[3, 8].isinf()
 
+    @pytest.mark.parametrize("views", [False, True], ids=["blocks", "views"])
     @pytest.mark.parametrize("lnc", ["1", "2"])
-    def test_gemm_fp64_wide_n(self, lnc, monkeypatch):
+    def test_gemm_fp64_wide_n(self, lnc, views, monkeypatch):
         """#146: N = 24577 (past the old ~24k SBUF limit of the combine)
-        with the default launch blocks: 1024-column Ozaki launches cut from
-        one stacked copy of B, the combine in 4096-column launches, a flagged
-        row; bitwise `reference_gemm`."""
+        with the default launch blocks, a flagged row; bitwise
+        `reference_gemm`. The 0.19 blocking: 1024-column Ozaki launches cut
+        from one stacked copy of B. Launch views (#178): 4096-column launches
+        (LAUNCH_N_WIDE) on views of B. Either way the combine runs in
+        4096-column launches."""
         import numpy as np
 
         from trnblas import gemm_fp64, ozaki
@@ -255,6 +258,7 @@ class TestOzakiSimulator:
 
         monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
         monkeypatch.setattr(dispatch, "_OZ_COMBINE_STRICT", True)
+        monkeypatch.setattr(dispatch, "_OZ_LAUNCH_VIEWS", views)
         calls: list = []
         real = fp64_kernels.call
 

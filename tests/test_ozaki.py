@@ -345,6 +345,9 @@ def native_reference(monkeypatch):
     monkeypatch.setattr(dispatch, "_OZ_COMBINE_STRICT", True)  # a combine bug fails the test
     monkeypatch.setattr(dispatch, "_oz_combine_failed", set())
     monkeypatch.delenv("TRNBLAS_OZAKI_COMBINE_COLS", raising=False)
+    # the 0.19 blocking (launches of at most LAUNCH_N columns cut from one
+    # restacked copy); the launch views (#178) have tests of their own
+    monkeypatch.setattr(dispatch, "_OZ_LAUNCH_VIEWS", False)
     combine_calls: list = []
 
     def ff_bits(name, *ts, simulate=False):
@@ -935,6 +938,123 @@ def test_oz_tiles_are_the_blocks(kmajor):
         assert torch.equal(t[j], ref) and t[j].is_contiguous()
 
 
+# ── launch views (#178) ──────────────────────────────────────────────────────
+
+
+def test_plan_launch_volume():
+    """`plan` with max_volume: launches of a small M x K block are wider than
+    max_n, in multiples of it, up to max_volume / (Mb Kb) columns and at most
+    max_wide; large M x K blocks and `plan` without it are unchanged."""
+    V, W, n = ozaki.LAUNCH_VOLUME, ozaki.LAUNCH_N_WIDE, ozaki.LAUNCH_N
+    # the DF-SCF Y calls: alkane20 (Mp 128, Kp 512), alkane40 (256, 1024)
+    _, _, nb = ozaki.plan(128, 512, 254800, 8, max_volume=V, max_wide=W)
+    assert [w for _, w in nb[:-1]] == [4096] * 62 and nb[-1] == (253952, 848)
+    _, _, nb = ozaki.plan(256, 1024, 128040, 8, max_volume=V, max_wide=W)
+    assert [w for _, w in nb[:-1]] == [4096] * 31 and nb[-1] == (126976, 1064)
+    # no cap (max_wide None or <= 0): the volume alone
+    for cap in (None, 0):
+        _, _, nb = ozaki.plan(128, 512, 254800, 8, max_volume=V, max_wide=cap)
+        assert [w for _, w in nb[:-1]] == [32768] * 7 and nb[-1] == (229376, 25424)
+    _, _, nb = ozaki.plan(256, 1024, 128040, 8, max_volume=V)
+    assert {w for _, w in nb[:-1]} == {8192} and len(nb) == 16
+    # a cap that is not a multiple of max_n rounds down to one; below max_n: max_n
+    _, _, nb = ozaki.plan(128, 512, 254800, 8, max_volume=V, max_wide=5000)
+    assert {w for _, w in nb[:-1]} == {4096}
+    _, _, nb = ozaki.plan(128, 512, 254800, 8, max_volume=V, max_wide=100)
+    assert {w for _, w in nb[:-1]} == {n}
+    # the volume still bounds a mid-size block under the cap: 1024 x 1024 -> 2048
+    _, _, nb = ozaki.plan(1024, 1024, 9000, 8, max_volume=V, max_wide=W)
+    assert {w for _, w in nb[:-1]} == {2048}
+    # K = Ym^T Ym (Mp 512, Kp 42240): one launch either way
+    assert ozaki.plan(512, 42240, 490, 8, max_volume=V) == ozaki.plan(512, 42240, 490, 8)
+    _, _, nb = ozaki.plan(1024, 4096, 9000, 8, max_volume=V)  # 1024 x 4096: max_n
+    assert {w for _, w in nb[:-1]} == {n}
+    _, _, nb = ozaki.plan(128, 512, 254800, 8)
+    assert {w for _, w in nb[:-1]} == {n} and len(nb) == 249
+    # the block bytes stay within `limit`
+    _, _, nb = ozaki.plan(128, 512, 254800, 8, limit=1 << 26, max_volume=V)
+    assert max(w for _, w in nb) * 512 * 2 * 8 <= 1 << 26
+
+
+@pytest.mark.parametrize("env,want", [(None, 4096), ("8192", 8192), ("0", 0)])
+def test_launch_cols_env(monkeypatch, env, want):
+    """`_oz_launch_cols`: TRNBLAS_OZAKI_LAUNCH_COLS, else LAUNCH_N_WIDE."""
+    if env is None:
+        monkeypatch.delenv("TRNBLAS_OZAKI_LAUNCH_COLS", raising=False)
+    else:
+        monkeypatch.setenv("TRNBLAS_OZAKI_LAUNCH_COLS", env)
+    assert dispatch._oz_launch_cols() == want
+
+
+@pytest.mark.parametrize(
+    "M,K,N,layout",
+    [
+        (81, 490, 9000, "row"),  # the Y shape: K-major B, cut into views
+        (1300, 300, 700, "a_t"),  # A^T view: K-major A, two M blocks as views
+        (81, 490, 9000, "b_t"),  # B^T view: B is not K-major, copied blocks
+    ],
+)
+def test_launch_views_route_matches_reference(native_reference, monkeypatch, M, K, N, layout):
+    """#178: a resident K-major operand of one K block is launched as strided
+    views of its digit stack (no `_oz_tiles` restack, one storage), in wider
+    launches (`LAUNCH_VOLUME`); the result is `reference_gemm` bit for bit."""
+    monkeypatch.setattr(dispatch, "_OZ_LAUNCH_VIEWS", True)
+    monkeypatch.setattr(ozaki, "LAUNCH_VOLUME", 128 * 512 * 2048)  # 2048-column launches
+    real_tiles = dispatch._oz_tiles
+    tiles: list = []
+
+    def rec_tiles(*a):
+        tiles.append(a[1:])
+        return real_tiles(*a)
+
+    monkeypatch.setattr(dispatch, "_oz_tiles", rec_tiles)
+    A, B = _inputs(M, K, N, seed=M + K)
+    a = A.T.contiguous().T if layout == "a_t" else A
+    b = B.T.contiguous().T if layout == "b_t" else B
+    C = trnblas.gemm_fp64(a, b)
+    assert torch.equal(C, ozaki.reference_gemm(A, B, 8))
+    if layout == "row":
+        assert [c[1][2] for c in native_reference] == [2048] * 4 + [808]
+        assert all(not c[3] for c in native_reference)  # B blocks: strided views
+        assert len({s[1] for s in native_reference.storages}) == 1 and not tiles
+    elif layout == "a_t":
+        assert [c[0][2] for c in native_reference] == [1024, 384]  # A^T's M blocks
+        assert all(not c[2] for c in native_reference)
+        assert tiles == [(True, 0, 384, 700, 1)]  # B: one block, its one copy as before
+        assert len({s[0] for s in native_reference.storages}) == 1
+    else:  # B not K-major: 2048-column blocks cut from one restack, as before
+        assert [c[1][2] for c in native_reference] == [2048] * 4 + [808]
+        assert all(c[3] for c in native_reference) and len(tiles) == 1
+
+
+@pytest.mark.parametrize(
+    "cols,want", [(None, [4096, 4096, 808]), ("0", [9000]), ("2048", [2048] * 4 + [808])]
+)
+def test_launch_views_width_cap(native_reference, monkeypatch, cols, want):
+    """The views route's launches are at most LAUNCH_N_WIDE columns
+    (TRNBLAS_OZAKI_LAUNCH_COLS; 0: the volume alone, one 9000-column launch
+    here), the same bits at any width."""
+    monkeypatch.setattr(dispatch, "_OZ_LAUNCH_VIEWS", True)
+    if cols is None:
+        monkeypatch.delenv("TRNBLAS_OZAKI_LAUNCH_COLS", raising=False)
+    else:
+        monkeypatch.setenv("TRNBLAS_OZAKI_LAUNCH_COLS", cols)
+    A, B = _inputs(81, 490, 9000, seed=571)
+    C = trnblas.gemm_fp64(A, B)
+    assert torch.equal(C, ozaki.reference_gemm(A, B, 8))
+    assert [c[1][2] for c in native_reference] == want
+
+
+def test_launch_views_off_is_the_019_blocking(native_reference, monkeypatch):
+    """TRNBLAS_OZAKI_LAUNCH_VIEWS=0 (`_OZ_LAUNCH_VIEWS` False): launches of at
+    most LAUNCH_N columns, contiguous blocks from one restack, same bits."""
+    A, B = _inputs(81, 490, 3000, seed=7)
+    C = trnblas.gemm_fp64(A, B)
+    assert torch.equal(C, ozaki.reference_gemm(A, B, 8))
+    assert [c[1][2] for c in native_reference] == [1024, 1024, 952]
+    assert all(c[3] for c in native_reference)
+
+
 def fp64_kernels_host_combine(hilo, ea, eb, k, rows, N, out):
     """combine_bits_device's host logic around the CPU stand-in kernel."""
     import unittest.mock
@@ -969,6 +1089,7 @@ def test_probe_ozaki_wide_selftest(tmp_path, monkeypatch, capsys):
         "_wrap_nki",
     ):
         monkeypatch.setattr(dispatch, name, getattr(dispatch, name))
+    monkeypatch.setattr(dispatch, "_OZ_LAUNCH_VIEWS", False)  # the #146 blocking
     monkeypatch.setattr(dispatch, "_ozaki_gemm_kernel", None, raising=False)
     monkeypatch.setattr(fp64_kernels, "call", fp64_kernels.call)
     monkeypatch.setenv("TRNBLAS_OZAKI_COMBINE_COLS", "4096")

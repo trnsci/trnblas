@@ -18,6 +18,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   words wide): for the DF-SCF Y = Lt sq calls, 81 of 256 rows (alkane20)
   and 161 of 384 (alkane40) were results. The bits are unchanged (the same
   words are copied).
+- `gemm_fp64` launches small-K products on views, in fewer and wider
+  launches (#178). A resident K-major operand with one K block is passed to
+  the Ozaki kernel as strided column views of its digit stack. There is no
+  `_oz_tiles` restack: for the DF-SCF Y = Lt sq call that copy was 2.09 GB
+  and took 22 ms at alkane20 and 29 ms at alkane40.
+  - Launches of small M x K blocks are up to `ozaki.LAUNCH_N_WIDE` = 4096
+    columns wide, not `LAUNCH_N` = 1024. The width is in multiples of
+    `LAUNCH_N`, and also at most `ozaki.LAUNCH_VOLUME` / (Mb Kb). The Y
+    calls then take 63 / 32 launches, not 249 / 126, and each launch is one
+    combine launch.
+  - On Trn2 the full-chunk Y call went from 280.6 to 251.0 ms at alkane20,
+    and from 254.8 to 225.0 ms at alkane40. An SCF iteration's Y and K calls
+    went from 1.60 to 1.46 s and from 11.54 to 10.49 s.
+  - The bits are unchanged: the kernel reads the same digits, and blocks are
+    column-local.
+  - Why the cap: a process traces each launch shape once, NKI's trace cache
+    is off by default, and the trace time grows with the launch.
+    - At 4096 columns, the first call of a process spent 0.8 s more on
+      kernel traces at alkane20 and 1.7 s more at alkane40.
+    - Uncapped (32768 / 8192 columns), it spent 8.7 s / 4.6 s more, for a
+      call 13 / 6 ms shorter than at 4096.
+  - Each view offset is a compiled kernel of its own: compiled once per
+    machine and loaded once per process.
+  - `TRNBLAS_OZAKI_LAUNCH_COLS` sets the cap; 0 leaves the volume bound
+    alone, which suits a warm trace cache. `TRNBLAS_OZAKI_LAUNCH_VIEWS=0`
+    restores the 0.19 blocking.
+  - `ozaki.plan` and `ozaki.run` take optional `max_volume` and `max_wide`.
 
 ## [0.19.0] - 2026-12-15
 
