@@ -1104,3 +1104,23 @@ def test_probe_ozaki_wide_selftest(tmp_path, monkeypatch, capsys):
     assert not rec["warnings"]
     assert probe.main(["summary", str(out)]) == 0
     assert "| 130x64x5000 |" in capsys.readouterr().out
+
+
+# ── slice loads of the Ozaki kernel (#182) ───────────────────────────────────
+
+
+def test_slice_load_plan_at_the_scf_shapes():
+    """The kernel's load plan (`_oz_keep`, `_oz_chunk`) at the DF-SCF launch
+    shapes of #173, per LNC=2 program: (keep a, keep b) and K tiles per
+    streamed chunk. Bytes are per partition: 256 TM per K tile of a, 2 W of b."""
+    keep, chunk = dispatch._oz_keep, dispatch._oz_chunk
+    # K = Ym^T Ym, alkane20: (8, 42240, 512) x (8, 42240, 490), TM 2, W 490
+    assert keep(8, 330, 2, 490) == (False, False) and chunk(512 + 980) == 16
+    # alkane40: (8, 21376, 1024) x (8, 21376, 970), TM 2, W 970 (512 + 458)
+    assert keep(8, 167, 2, 970) == (False, False) and chunk(512 + 1940) == 8
+    # Y = Lt sq, alkane20: (8, 512, 128) x (8, 512, 4096), TM 1, 2 tiles of 1024
+    assert keep(8, 4, 1, 1024) == (True, True)
+    # alkane40: (8, 1024, 256) x (8, 1024, 4096), TM 2: a kept, b in 8-tile chunks
+    assert keep(8, 8, 2, 1024) == (True, False) and chunk(2048) == 8
+    # the budgets themselves
+    assert chunk(0) == 32 and chunk(dispatch._OZ_CHUNK_BYTES + 1) == 1

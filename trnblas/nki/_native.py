@@ -90,6 +90,21 @@ def ozaki_gemm(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return _alloc.run(_d._ozaki_gemm_kernel, at, b)
 
 
+def _fake_ozaki_gemm(at, b):
+    return at.new_empty((2, at.shape[2], b.shape[2]), dtype=torch.float32)
+
+
+# The kernel's slice-load variants (#182, TRNBLAS_OZAKI_GEMM_LOADS): same bits.
+@nki_op("trnblas::ozaki_gemm_auto", mutates_args={}, fake_fn=_fake_ozaki_gemm)
+def ozaki_gemm_auto(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_gemm_auto_kernel, at, b)
+
+
+@nki_op("trnblas::ozaki_gemm_tile", mutates_args={}, fake_fn=_fake_ozaki_gemm)
+def ozaki_gemm_tile(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_gemm_tile_kernel, at, b)
+
+
 @nki_op(
     "trnblas::ozaki_emax",
     mutates_args={},
@@ -301,6 +316,8 @@ OPS = {
     "j_batched": j_batched,
     "pair_energy_sym": pair_energy_sym,
     "ozaki_gemm": ozaki_gemm,
+    "ozaki_gemm_auto": ozaki_gemm_auto,
+    "ozaki_gemm_tile": ozaki_gemm_tile,
     "ozaki_emax": ozaki_emax,
     "ozaki_split": ozaki_split,
     "ozaki_emax_col": ozaki_emax_col,
