@@ -19,16 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `LAUNCH_N`, and also at most `ozaki.LAUNCH_VOLUME` / (Mb Kb). The Y
     calls then take 63 / 32 launches, not 249 / 126, and each launch is one
     combine launch.
-  - On Trn2 the full-chunk Y call went from 280.8 to 252.1 ms at alkane20,
-    and from 255.6 to 225.3 ms at alkane40.
+  - On Trn2 the full-chunk Y call went from 280.6 to 251.0 ms at alkane20,
+    and from 254.8 to 225.0 ms at alkane40. An SCF iteration's Y and K calls
+    went from 1.60 to 1.46 s and from 11.54 to 10.49 s.
   - The bits are unchanged: the kernel reads the same digits, and blocks are
     column-local.
   - Why the cap: a process traces each launch shape once, NKI's trace cache
     is off by default, and the trace time grows with the launch.
     - At 4096 columns, the first call of a process spent 0.8 s more on
-      kernel traces at alkane20 and 1.6 s more at alkane40.
+      kernel traces at alkane20 and 1.7 s more at alkane40.
     - Uncapped (32768 / 8192 columns), it spent 8.7 s / 4.6 s more, for a
-      call 14 / 6 ms shorter than at 4096.
+      call 13 / 6 ms shorter than at 4096.
   - Each view offset is a compiled kernel of its own: compiled once per
     machine and loaded once per process.
   - `TRNBLAS_OZAKI_LAUNCH_COLS` sets the cap; 0 leaves the volume bound

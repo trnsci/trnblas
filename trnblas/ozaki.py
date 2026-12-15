@@ -490,7 +490,7 @@ LAUNCH_VOLUME = 1 << 31
 # that grows with Mb Kb Nb (NKI's trace cache is off by default): on Trn2 the
 # DF-SCF Y call (Mb 128, Kp 512 at alkane20; 256, 1024 at alkane40) gained
 # 8.7 s / 4.6 s of first-call kernel traces at 32768 / 8192 columns, against
-# 0.8 s / 1.6 s at 4096, which costs 14 / 6 ms more per call. 4096 is also
+# 0.8 s / 1.7 s at 4096, which costs 13 / 6 ms more per call. 4096 is also
 # `fp64_kernels.COMBINE_COLS`, so each launch is one combine launch.
 LAUNCH_N_WIDE = 4096
 
