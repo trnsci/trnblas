@@ -302,7 +302,6 @@ def test_device_combine_wide_n(require_nki, monkeypatch, N):
     _digest_check(f"ozaki_wide_{M}x{K}x{N}", hashlib.sha256(dev.numpy().tobytes()).hexdigest())
 
 
-
 def test_device_combine_live_rows(require_nki, monkeypatch):
     """#177: a band whose padding and flag rows are most of its launch output
     (M = 130 of Rp + 128 = 384 rows, N = 9000: three combine launches)
@@ -332,6 +331,7 @@ def test_device_combine_live_rows(require_nki, monkeypatch):
         f"ozaki_device_combine_live_{M}x{K}x{N}",
         hashlib.sha256(dev.numpy().tobytes()).hexdigest(),
     )
+
 
 def test_device_combine_time(require_nki, monkeypatch):
     """End to end at 4096^3 (k = 8), device combine against the host combine
