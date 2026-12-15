@@ -80,9 +80,37 @@ def test_wide_range_data_at_k10(require_nki):
     "shape,k", [((515, 3000, 241), 8), ((256, 1000, 1000), 6), ((130, 128, 1), 3)]
 )
 def test_bitwise_equals_host_reference(require_nki, shape, k):
-    """At any LNC: the device result is the host reference, bit for bit."""
+    """At any LNC: the device result is the host reference, bit for bit
+    (N = 1 on the Ozaki route: `vector="ozaki"`, #174)."""
     A, B = inputs(*shape, seed=3)
-    assert torch.equal(trnblas.gemm_fp64(A, B, slices=k), ozaki.reference_gemm(A, B, k))
+    C = trnblas.gemm_fp64(A, B, slices=k, vector="ozaki")
+    assert torch.equal(C, ozaki.reference_gemm(A, B, k))
+
+
+def test_vector_placement(require_nki, monkeypatch):
+    """#174: a matrix-vector product of host operands is host fp64 and never
+    reaches the device route; `vector="ozaki"` still gives the Ozaki bits;
+    a device-resident one stays on the device route."""
+
+    def device_route(*a, **k):
+        raise AssertionError("a host matrix-vector product reached the device route")
+
+    A, B = inputs(520, 3000, 1, seed=12)
+    At = A.T.contiguous()
+    with monkeypatch.context() as m:
+        m.setattr(D, "nki_gemm_fp64", device_route)
+        assert torch.equal(trnblas.gemm_fp64(A, B), A @ B)
+        assert torch.equal(trnblas.gemm_fp64(At, B, transA=True), At.mT @ B)
+        assert torch.equal(trnblas.gemm_fp64(B.T, At), B.T @ At)
+    ref = ozaki.reference_gemm(A, B, 8)
+    C = trnblas.gemm_fp64(A, B, vector="ozaki")
+    assert torch.equal(C, ref) and max_cw(C, A, B) <= 4e-15
+    try:
+        Ad, Bd = A.to("neuron"), B.to("neuron")
+    except Exception as exc:  # pragma: no cover - fp64 storage on the device
+        pytest.skip(f"no float64 device tensors: {exc}")
+    Cd = trnblas.gemm_fp64(Ad, Bd)
+    assert Cd.device.type == "neuron" and torch.equal(Cd.cpu(), ref)
 
 
 def test_transposed_operands(require_nki):

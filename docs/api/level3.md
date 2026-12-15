@@ -19,7 +19,7 @@ CPU/GPU.
 Batched GEMM over the leading dimension — used for DF-MP2 tensor contractions
 over auxiliary basis indices. Routed like `gemm` on the native path.
 
-## `gemm_fp64(A, B, *, slices=8, transA=False, transB=False, scheme="ozaki1", moduli=None)`
+## `gemm_fp64(A, B, *, slices=8, transA=False, transB=False, scheme="ozaki1", moduli=None, vector=None)`
 
 fp64-class product `op(A) @ op(B)` on the bf16 Tensor Engine, by Ozaki
 splitting ([#22](https://github.com/trnsci/trnblas/issues/22)). Returns
@@ -100,6 +100,29 @@ Properties:
   bits or digit stack reach 2 GiB (#112), and for an operand with a row of A
   (column of B) whose largest element is subnormal: its exponent comes from
   the bit length, which the device route leaves to the host.
+- **Matrix-vector products are placed on the host (#174).** When op(A) has
+  one row or op(B) one column (min(M, N) == 1) and both operands are host
+  tensors, `gemm_fp64` computes the product in host fp64 (`vector="host"`,
+  the default). A matrix-vector product reads each matrix element once, so
+  on the device it costs at least the upload of the matrix (8 bytes per
+  element over the host link) before any arithmetic, plus the split, the
+  k(k+1)/2 slice passes over the matrix and the combine; on the host, where
+  the operand already lives, it runs at memory bandwidth. Measured on Trn2
+  ([#173](https://github.com/trnsci/trnblas/issues/173), the DF-SCF J build):
+  (520, 120295) × (120295, 1) took 152 ms on the Ozaki route against 35 ms in
+  host fp64 on two threads, and (132, 470935) × (470935, 1) 407 ms against
+  40 ms. The result is the host BLAS fp64 product on torch's host threads
+  (`OMP_NUM_THREADS`), with the host BLAS's accuracy and bits (which can
+  depend on the thread count), not the Ozaki route's. The host error grows
+  with K; the Ozaki route's exact integer sums do not, but lose relative
+  precision on entries far below their row / column maximum. On those calls
+  ([#174](https://github.com/trnsci/trnblas/issues/174)) max |C − C_exact| /
+  (|A| |B|) was 1.2–1.8e-16 on the host against 0.07–0.31e-16 at k = 8 for
+  the long-K d = Bc^T pw (K = 120295, 470935), and 0.9–1.8e-16 against
+  5.8–14e-16 for J = Bc d (K = 66 to 520). `vector="ozaki"` (or
+  `TRNBLAS_GEMM_FP64_VECTOR=ozaki`) keeps these products on the `scheme`
+  route like any other shape, for A/B runs. Device-resident operands and
+  min(M, N) > 1 are unaffected.
 - **Routes.** The kernel runs on the native TorchNeuron path (Trn2/Trn3) and
   under `TRNBLAS_USE_SIMULATOR=1`. On CPU, on Trn1 (XLA), under
   `set_backend("pytorch")`, and for non-finite operands (found from the

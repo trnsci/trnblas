@@ -17,6 +17,7 @@ host CPU or upload + aten for host operands.
 
 from __future__ import annotations
 
+import os
 import warnings
 
 import torch
@@ -134,6 +135,21 @@ def batched_gemm(
     return _scale_add(nki_batched_gemm(a, b), alpha, beta, C)
 
 
+_VECTOR_ROUTES = ("host", "ozaki")
+
+
+def _vector_route(vector: str | None) -> str:
+    """gemm_fp64's route for matrix-vector products: `vector`, else
+    TRNBLAS_GEMM_FP64_VECTOR, else "host" (#174)."""
+    src = "vector"
+    if vector is None:
+        vector, src = os.environ.get("TRNBLAS_GEMM_FP64_VECTOR", "host"), "TRNBLAS_GEMM_FP64_VECTOR"
+    v = vector.strip().lower() if isinstance(vector, str) else None
+    if v not in _VECTOR_ROUTES:
+        raise ValueError(f"gemm_fp64: {src} must be 'host' or 'ozaki', got {vector!r}")
+    return v
+
+
 def gemm_fp64(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -143,6 +159,7 @@ def gemm_fp64(
     transB: bool = False,
     scheme: str = "ozaki1",
     moduli: int | None = None,
+    vector: str | None = None,
 ) -> torch.Tensor:
     """fp64-class matrix product op(A) @ op(B) on the bf16 Tensor Engine (#22).
 
@@ -186,6 +203,30 @@ def gemm_fp64(
     per modulus; `slices` is ignored); the result is deterministic and equals
     `trnblas.ozaki2.reference_gemm` bit for bit. The operands are scaled and
     reduced on the host. `scheme="ozaki1"` (the default) is unchanged.
+
+    Matrix-vector products (op(A) with one row or op(B) with one column,
+    min(M, N) == 1) of host operands are placed on the host and computed in
+    fp64 there (`vector="host"`, the default; #174). A matrix-vector product
+    reads each matrix element once, so on the device it would cost at least
+    the upload of the matrix (8 bytes per element over the host link) before
+    any arithmetic, and the Ozaki route adds the split, k (k + 1) / 2 slice
+    passes over the matrix and the combine. On the host, where the operand
+    already lives, it runs at memory bandwidth. On Trn2 (#173) the DF-SCF J
+    build's (520, 120295) x (120295, 1) took 152 ms on the Ozaki route
+    against 35 ms in host fp64 on two threads, and (132, 470935) x
+    (470935, 1) 407 against 40 ms. The result is the host BLAS fp64
+    product, using torch's host threads (OMP_NUM_THREADS), with the host
+    BLAS's accuracy, which is not the Ozaki route's: the host error grows
+    with K, while the Ozaki route's exact integer sums do not, but lose
+    relative precision on entries far below their row / column maximum. On
+    those DF-SCF calls (#174), max |C - C_exact| / (|A| |B|) was 1.2e-16 to
+    1.8e-16 on the host against 0.7e-17 to 3.1e-17 at slices=8 for d =
+    Bc^T pw (K = 120295 and 470935), and 0.9e-16 to 1.8e-16 against 5.8e-16
+    to 1.4e-15 for J = Bc d (K = 66 to 520). The bits are the host BLAS's,
+    not `ozaki.reference_gemm`'s, and can depend on the host thread count.
+    `vector="ozaki"` keeps these calls on the `scheme` route like any other
+    shape (for A/B runs and tests). TRNBLAS_GEMM_FP64_VECTOR ("host" or "ozaki") sets the
+    default. Device operands, and min(M, N) > 1, are unaffected.
     """
     from .nki.dispatch import nki_gemm_fp64
     from .ozaki import check_slices
@@ -213,9 +254,15 @@ def gemm_fp64(
         raise ValueError(
             f"gemm_fp64: inner dimensions differ: op(A) {tuple(a.shape)}, op(B) {tuple(b.shape)}"
         )
+    route = _vector_route(vector)
     device = A.device
+    host_operands = A.device.type == "cpu" and B.device.type == "cpu"
     a = a.detach().to("cpu", torch.float64)
     b = b.detach().to("cpu", torch.float64)
+    if route == "host" and host_operands and min(a.shape[0], b.shape[1]) == 1:
+        # placement, not a fallback (#174): the product is memory-bound on
+        # the matrix, which is already here; uploading it costs as much
+        return torch.matmul(a, b)
     if scheme == "ozaki2":
         from .nki.ozaki2_kernels import gemm as ozaki2_gemm
 
