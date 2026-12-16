@@ -9,9 +9,13 @@ data (the setup that exposes the bug reliably), or produced on the device by
 products below the rule are still exactly the plain aten call.
 
 Each case needs about 9-14 GB of one logical core's device memory and about
-10 GB of host memory; run one test process per core.
+10 GB of host memory; run one test process per core. On a chip shared with
+other workloads, an allocation can still fail with NRT_RESOURCE after the
+runtime's drain (#153, #156). Each test then frees its tensors and runs once
+more, and skips with that reason if the allocation fails again.
 """
 
+import functools
 import gc
 
 import pytest
@@ -60,20 +64,52 @@ def _free():
     gc.collect()
 
 
+def _headroom(test):
+    """Run `test`; on an NRT_RESOURCE allocation failure (device memory
+    headroom, not a wrong result) free its tensors and run it once more, then
+    skip with the reason (#156). Any other failure fails the test."""
+
+    @functools.wraps(test)
+    def run(*args, **kwargs):
+        for _ in range(2):
+            try:
+                return test(*args, **kwargs)
+            except Exception as exc:  # the runtime raises RuntimeError
+                if "NRT_RESOURCE" not in str(exc):
+                    raise
+                first = str(exc).splitlines()[0][:200]
+            gc.collect()  # the failed attempt's frames held its device tensors
+        pytest.skip(
+            f"device memory headroom (#156): NRT_RESOURCE twice, after a retry: {first}. "
+            "Run this file in its own process on a core with no other work."
+        )
+
+    return run
+
+
 @pytest.fixture(params=["upload", "device"])
 def source(request):
     return request.param
 
 
 def _device_operand(X: torch.Tensor, source: str):
-    """(decoy, X on the device): uploaded above a decoy, or a device `clone`."""
-    decoy = (-X).to(DEV)  # different data directly below
+    """(decoy, X on the device): uploaded above a decoy, or a device `clone`
+    above the decoy. The clone's source is uploaded first, below the decoy,
+    and freed before the product, so the product sees the same two live
+    operands in both cases (#156: the source upload was a third 4 GiB tensor
+    still live at the call, 21 of the 24 GB of a logical core)."""
     if source == "upload":
+        decoy = (-X).to(DEV)  # different data directly below
         return decoy, X.to(DEV)
-    return decoy, X.to(DEV).clone()
+    src = X.to(DEV)
+    decoy = (-X).to(DEV)
+    Xd = src.clone()
+    del src
+    return decoy, Xd
 
 
 class TestSpan4GiB:
+    @_headroom
     def test_gemm_long_b_rows(self, source):
         A, B = _host(96, 128), _host(128, N_BAD, seed=1)
         decoy, Bd = _device_operand(B, source)
@@ -81,6 +117,7 @@ class TestSpan4GiB:
         assert out.device.type == "neuron"
         assert _rel(out, A @ B) < 1e-5
 
+    @_headroom
     def test_gemm_transposed_lhs_lnc_shape(self, source):
         # M = 64, K = 128 transposed view: the `auto` LNC-kernel region (#79).
         At, B = _host(128, 64), _host(128, N_BAD, seed=1)
@@ -88,31 +125,42 @@ class TestSpan4GiB:
         out = trnblas.gemm(1.0, At.to(DEV), Bd, transA=True)
         assert _rel(out, At.T @ B) < 1e-5
 
+    @_headroom
     def test_gemm_long_a_rows(self, source):
         A, B = _host(128, N_BAD), _host(N_BAD, 64, seed=1)
         decoy, Ad = _device_operand(A, source)
         out = trnblas.gemm(1.0, Ad, B.to(DEV))
         assert _rel(out, A @ B) < 1e-5
 
+    @_headroom
     def test_gemm_long_result_rows(self):
-        # (128, 128) @ (128, N): the result itself has the bad layout.
-        A, B = _host(128, 128), _host(128, N_BAD, seed=1)
-        out = trnblas.gemm(1.0, A.to(DEV), B.to(DEV))
+        # (128, 64) @ (64, N): only the result has the bad layout. B's 64 rows
+        # span 2 GiB, below the rule (K = 128 also blocked B, #156: a 4 GiB
+        # B and its K blocks on top of the result's).
+        A, B = _host(128, 64), _host(64, N_BAD, seed=1)
+        Ad, Bd = A.to(DEV), B.to(DEV)
+        assert not D._span_block(Bd) and D._neuron_mm_unsafe(Ad, Bd)
+        out = trnblas.gemm(1.0, Ad, Bd)
         assert out.shape == (128, N_BAD)
         assert _rel(out, A @ B) < 1e-5
 
+    @_headroom
     def test_batched_gemm(self, source):
-        A, B = _host(1, 96, 128), _host(1, 128, N_BAD, seed=1)
+        # M = 32: B's layout is the case; the result's two K-block parts and
+        # their sum are 1 GB each, not 3 GB at M = 96 (#156).
+        A, B = _host(1, 32, 128), _host(1, 128, N_BAD, seed=1)
         decoy, Bd = _device_operand(B, source)
         out = trnblas.batched_gemm(1.0, A.to(DEV), Bd)
         assert _rel(out, A @ B) < 1e-5
 
+    @_headroom
     def test_syrk_long_rows(self, source):
         A = _host(128, N_BAD)
         decoy, Ad = _device_operand(A, source)
         out = trnblas.syrk(1.0, Ad)
         assert _rel(out, A @ A.T) < 1e-5
 
+    @_headroom
     def test_gemm_host_operands(self):
         # Host in, host out: the aten route uploads, blocks, and downloads.
         A, B = _host(96, 128), _host(128, N_BAD, seed=1)
@@ -120,6 +168,7 @@ class TestSpan4GiB:
         assert out.device.type == "cpu"
         assert _rel(out, A @ B) < 1e-5
 
+    @_headroom
     def test_below_rule_is_the_plain_call(self):
         A, B = _host(96, 128), _host(128, N_OK, seed=1)
         decoy, Bd = _device_operand(B, "upload")
