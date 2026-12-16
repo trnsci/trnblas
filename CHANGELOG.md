@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tests
+
+- The #112 device span tests (`tests/test_neuron_span_device.py`) use less
+  device memory and handle a failed allocation themselves (#156).
+  - **Why.** `test_batched_gemm[device]` reserved about 21 of the 24 GB of a
+    logical core, and `test_gemm_long_result_rows` about 16 GB. On a chip
+    shared with other workloads both failed now and then with
+    `NRT_RESOURCE on retry after drain`, and each failure cost a rerun.
+  - **`[device]` operands.** The clone's source is uploaded first, below
+    the decoy, and freed before the product. The product then has the
+    decoy and the clone live, as in `[upload]`, and the clone sits directly
+    above the decoy's different data.
+  - **`test_batched_gemm`** uses M = 32 instead of 96. B's layout is the
+    case under test, and the result's two K-block parts and their sum are
+    1 GB each instead of 3 GB.
+  - **`test_gemm_long_result_rows`** uses (128, 64) @ (64, N). Only the
+    result has the bad layout now, and B is 2 GiB instead of 4 GiB.
+  - **NRT_RESOURCE handling.** On an `NRT_RESOURCE` failure a span test
+    frees its tensors and runs once more. If it fails the same way again,
+    it skips with that reason. Any other failure still fails.
+  - CPU tests check the new shapes against the span rules (on meta tensors)
+    and the retry / skip logic.
+
 ## [0.19.1] - 2026-12-15
 
 ### Changed
