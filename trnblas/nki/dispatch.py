@@ -898,6 +898,30 @@ def _oz_device_block(dg, cache: dict, key: str, kk, xx) -> torch.Tensor:
     return cache[ck]
 
 
+# Slice loads of the Ozaki kernel (#182, `_oz_ld`): TRNBLAS_OZAKI_GEMM_LOADS
+# picks the kernel. "hwdge" (default): chunks of K tiles and slices kept in
+# SBUF across pairs, with hardware DMA descriptor generation; "auto": the same
+# loads, descriptor generation left to the compiler; "tile": the 0.19.1 loads
+# (a_t and b_t once per slice pair and K tile). All three return the same bits.
+_OZ_GEMM_LOADS = {
+    "hwdge": ("_ozaki_gemm_kernel", "ozaki_gemm"),
+    "auto": ("_ozaki_gemm_auto_kernel", "ozaki_gemm_auto"),
+    "tile": ("_ozaki_gemm_tile_kernel", "ozaki_gemm_tile"),
+}
+
+
+def _oz_gemm_loads() -> tuple:
+    """(kernel, native op name) of the Ozaki kernel for TRNBLAS_OZAKI_GEMM_LOADS
+    (read at each launch; default "hwdge")."""
+    v = os.environ.get("TRNBLAS_OZAKI_GEMM_LOADS", "").strip().lower() or "hwdge"
+    if v not in _OZ_GEMM_LOADS:
+        raise ValueError(
+            f"TRNBLAS_OZAKI_GEMM_LOADS must be one of {sorted(_OZ_GEMM_LOADS)}, got {v!r}"
+        )
+    name, op = _OZ_GEMM_LOADS[v]
+    return globals()[name], op
+
+
 def _ozaki_launcher(keep_on_device: bool = False):
     """`ozaki.run`'s launch for one gemm_fp64 call: the NKI kernel on K-major
     device slices (uploaded once when they fit, see `_OZ_RESIDENT_BYTES`), or
@@ -909,14 +933,15 @@ def _ozaki_launcher(keep_on_device: bool = False):
     cache: dict = {}
 
     def launch(da, db, m, kk, n):
+        kernel, op = _oz_gemm_loads()
         if _use_simulator():
             at, bt = ozaki.host_blocks(da, db, m, kk, n)
-            _check_kernel_operands("ozaki_gemm", at, bt)
-            return _simulate_bf16(_ozaki_gemm_kernel, at, bt)
-        _check_kernel_operands("ozaki_gemm", da.d, db.d)
+            _check_kernel_operands(op, at, bt)
+            return _simulate_bf16(kernel, at, bt)
+        _check_kernel_operands(op, da.d, db.d)
         at = _oz_device_block(da, cache, "a", kk, m)
         bt = _oz_device_block(db, cache, "b", kk, n)
-        hilo = _call_kernel(_ozaki_gemm_kernel, "ozaki_gemm", at, bt)
+        hilo = _call_kernel(kernel, op, at, bt)
         return hilo if keep_on_device else _to_host(hilo, "cpu")
 
     return launch
@@ -1434,6 +1459,8 @@ _KERNEL_DTYPES: dict[str, frozenset] = {
     "j_batched": _FP32_KERNEL_DTYPES,
     "pair_energy_sym": _FP32_KERNEL_DTYPES,
     "ozaki_gemm": frozenset({torch.bfloat16}),  # integer slices, #22
+    "ozaki_gemm_auto": frozenset({torch.bfloat16}),  # its load variants, #182
+    "ozaki_gemm_tile": frozenset({torch.bfloat16}),
     "ozaki_emax": frozenset({torch.int32}),  # raw fp64 bits, #123
     "ozaki_split": frozenset({torch.int32, torch.float32}),  # raw bits + exponent constants
     "ozaki_emax_col": frozenset({torch.int32}),
@@ -3445,6 +3472,40 @@ def _lnc_sizes(D, T):
     return out
 
 
+# Slice loads of the Ozaki kernel (#182). On Trn2 (#173, window 11) the
+# 0.19 kernel loaded a_t and b_t once per (slice pair, K tile): 72 DMAs
+# per K tile for the 36 pairs of k = 8, each a software-DGE descriptor
+# build on GpSimd (~775 ns), which bound the long-K calls (GpSimd 99 %
+# busy, TensorE 16-68 %). The loads now come in chunks of several K
+# tiles, one DMA per (pair, operand, chunk), with hardware DGE (`mode`
+# "hwdge": a's on the Sync queue, b's on the Scalar queue), and when one
+# tile's slices fit in SBUF they are loaded once and kept for all pairs
+# (a's for every N tile of its M block). Only where the operands come
+# from changes: every nc_matmul has the same operands, `accumulate` flag
+# and order as before, so the PSUM groups, their evictions and the bits
+# are those of 0.19.1. Modes: "hwdge" (default), "auto" (the same loads,
+# the compiler picks the descriptor generation), "tile" (0.19.1's loads).
+_OZ_CHUNK_BYTES = 24 * 1024  # per partition: a streamed chunk of a and b
+_OZ_KEEP_BYTES = 96 * 1024  # per partition: slices kept for a whole tile
+
+
+def _oz_chunk(per):
+    """K tiles per streamed chunk: the largest power of two up to the
+    32-tile PSUM group whose `per` bytes per K tile fit _OZ_CHUNK_BYTES."""
+    c = 32
+    while c > 1 and c * per > _OZ_CHUNK_BYTES:
+        c //= 2
+    return c
+
+
+def _oz_keep(k, KT, TM, W):
+    """(keep a, keep b): slice tiles held in SBUF for the whole tile."""
+    a, b = k * KT * 256 * TM, k * KT * 2 * W
+    if a + b <= _OZ_KEEP_BYTES:
+        return True, True
+    return 2 * a <= _OZ_KEEP_BYTES, False
+
+
 def _lnc_tm(K, itemsize):
     """128-row M tiles per block: up to 4, with the block's A^T at most
     64 KiB per partition (a staged block and the next one's rows can be
@@ -4029,9 +4090,29 @@ if HAS_NKI:
             for _ in range(TM)
         ]
 
+    def _oz_ld(src, s, k0, c, x0, w, keep, eng, mode):
+        """K tiles k0 // 128 .. + c - 1 of slice s of `src` (k, Kp, X),
+        columns x0 .. x0 + w - 1, as (tile, index of K tile k0 // 128 in it).
+        The tile is SBUF (128, n, w): K row r of K tile j at partition r and
+        index j. With `keep` (a dict) each slice is loaded once, all of K."""
+        if keep is not None:
+            if s not in keep:
+                keep[s] = _oz_dma(src, s, 0, src.shape[1] // 128, x0, w, eng, mode)
+            return keep[s], k0 // 128
+        return _oz_dma(src, s, k0, c, x0, w, eng, mode), 0
+
+    def _oz_dma(src, s, k0, c, x0, w, eng, mode):
+        t = nl.ndarray((128, c, w), dtype=src.dtype, buffer=nl.sbuf)
+        v = src[s, k0 : k0 + c * 128, x0 : x0 + w].reshape_dim(0, (c, 128)).permute((1, 0, 2))
+        if mode == "hwdge":
+            nisa.dma_copy(dst=t, src=v, dge_mode=nisa.dge_mode.hwdge, engine=eng)
+        else:
+            nisa.dma_copy(dst=t, src=v)
+        return t
+
     def _oz_mm(at, b, ps, s, t, k0, m0, TM, n0, nsizes, acc):
         """One K tile (rows k0 .. k0 + 127) of slice pair (s, t) into PSUM,
-        accumulating iff `acc`."""
+        accumulating iff `acc`, from its own two loads (mode "tile")."""
         W = sum(nsizes)
         a_t = nl.load(at[s, k0 : k0 + 128, m0 : m0 + 128 * TM])
         b_t = nl.load(b[t, k0 : k0 + 128, n0 : n0 + W])
@@ -4046,34 +4127,70 @@ if HAS_NKI:
                 )
             off += nsizes[j]
 
-    def _oz_run(at, b, ps, s, t, k0, n, m0, TM, n0, nsizes, first):
+    def _oz_mm_at(A, ia, B, ib, ps, TM, nsizes, acc):
+        """`_oz_mm` on loaded tiles: K tile `ia` of A and `ib` of B."""
+        off = 0
+        for j in range(len(nsizes)):
+            for i in range(TM):
+                nisa.nc_matmul(
+                    dst=ps[i][j],
+                    stationary=A[0:128, ia, i * 128 : (i + 1) * 128],
+                    moving=B[0:128, ib, off : off + nsizes[j]],
+                    accumulate=acc,
+                )
+            off += nsizes[j]
+
+    # The load plan of the 0.19.1 kernel: two loads per K tile (`_oz_mm`).
+    # The Ozaki II kernels (`ozaki2_kernels`) pass it to `_oz_run` as is.
+    _OZ_TILE_LOADS = {"mode": "tile"}
+
+    def _oz_run(at, b, ps, s, t, k0, n, m0, TM, n0, nsizes, first, L):
         """n K tiles (static n >= 1) of slice pair (s, t) from row k0 into PSUM
         group `ps`, in K order. With `first` the run opens the group: its
         first K tile overwrites PSUM (accumulate=False) and the rest
         accumulate; on NeuronCore-v3 a matmul may not accumulate onto PSUM
-        set by a non-matmul instruction (trnsci#185)."""
-        if first:
-            _oz_mm(at, b, ps, s, t, k0, m0, TM, n0, nsizes, False)
-            for kk in nl.affine_range(n - 1):
-                _oz_mm(at, b, ps, s, t, k0 + (kk + 1) * 128, m0, TM, n0, nsizes, True)
-        else:
-            for kk in nl.affine_range(n):
-                _oz_mm(at, b, ps, s, t, k0 + kk * 128, m0, TM, n0, nsizes, True)
+        set by a non-matmul instruction (trnsci#185). `L` is the tile's load
+        plan (`_oz_tile`): the K tiles come in chunks of L["chunk"], or from
+        the kept slices L["a"] / L["b"]."""
+        if L["mode"] == "tile":
+            if first:
+                _oz_mm(at, b, ps, s, t, k0, m0, TM, n0, nsizes, False)
+                for kk in nl.affine_range(n - 1):
+                    _oz_mm(at, b, ps, s, t, k0 + (kk + 1) * 128, m0, TM, n0, nsizes, True)
+            else:
+                for kk in nl.affine_range(n):
+                    _oz_mm(at, b, ps, s, t, k0 + kk * 128, m0, TM, n0, nsizes, True)
+            return
+        W = sum(nsizes)
+        mode = L["mode"]
+        for kt in range(0, n, L["chunk"]):
+            c = min(L["chunk"], n - kt)
+            r = k0 + kt * 128
+            A, ia = _oz_ld(at, s, r, c, m0, 128 * TM, L["a"], nisa.engine.sync, mode)
+            B, ib = _oz_ld(b, t, r, c, n0, W, L["b"], nisa.engine.scalar, mode)
+            for kk in range(c):
+                _oz_mm_at(A, ia + kk, B, ib + kk, ps, TM, nsizes, kt + kk > 0 or not first)
 
-    def _oz_tile(at, b, out, m0, TM, n0, nsizes):
+    def _oz_tile(at, b, out, m0, TM, n0, nsizes, mode, keep_a):
         """TM M tiles (128 rows each) x N sub-tiles `nsizes` (each <= 512) of
         the (hi, lo) output, from row m0 and column n0.
 
-        Diagonals d = k-1 .. 0 (smallest first, static); within a diagonal
-        the PSUM groups of `ozaki.diag_groups` run as runtime loops, so the
-        traced code is O(k), not O(groups). With KT >= 32 K tiles, each pair
-        (s, t) = (j, d - j) is its own run of 32-tile groups plus a remainder;
-        with KT < 32, a group holds 32 // KT whole pairs. Each group's integer
-        sum is exact in PSUM and is evicted by `_oz_evict`."""
+        Diagonals d = k-1 .. 0 (smallest first), and within a diagonal the
+        PSUM groups of `ozaki.diag_groups` (all loops unroll at trace time).
+        With KT >= 32 K tiles, each pair (s, t) = (j, d - j) is its own run
+        of 32-tile groups plus a remainder; with KT < 32, a group holds
+        32 // KT whole pairs. Each group's integer sum is exact in PSUM and
+        is evicted by `_oz_evict`. `keep_a` (a dict, or None) holds the M
+        block's kept a slices (`_oz_mblock`); b's are kept per tile when
+        `_oz_keep` says they fit."""
         k = at.shape[0]
         KT = at.shape[1] // 128
         NS = len(nsizes)
         noff = [sum(nsizes[:j]) for j in range(NS)]
+        W = sum(nsizes)
+        kb = _oz_keep(k, KT, TM, W)[1] and keep_a is not None
+        per = (0 if keep_a is not None else 256 * TM) + (0 if kb else 2 * W)
+        L = {"mode": mode, "chunk": _oz_chunk(per), "a": keep_a, "b": {} if kb else None}
         hi = [
             [nl.zeros((128, ns), dtype=nl.float32, buffer=nl.sbuf) for ns in nsizes]
             for _ in range(TM)
@@ -4090,11 +4207,11 @@ if HAS_NKI:
                 for jp in nl.sequential_range(d + 1):
                     for g in nl.sequential_range(G):
                         ps = _oz_psum(TM, nsizes)
-                        _oz_run(at, b, ps, jp, d - jp, g * 32 * 128, 32, m0, TM, n0, nsizes, True)
+                        _oz_run(at, b, ps, jp, d - jp, g * 4096, 32, m0, TM, n0, nsizes, True, L)
                         _oz_evict(ps, hi, lo, scale, TM, nsizes)
                     if R:
                         ps = _oz_psum(TM, nsizes)
-                        _oz_run(at, b, ps, jp, d - jp, G * 32 * 128, R, m0, TM, n0, nsizes, True)
+                        _oz_run(at, b, ps, jp, d - jp, G * 4096, R, m0, TM, n0, nsizes, True, L)
                         _oz_evict(ps, hi, lo, scale, TM, nsizes)
             else:
                 P = 32 // KT
@@ -4103,18 +4220,18 @@ if HAS_NKI:
                 for g in nl.sequential_range(NG):
                     ps = _oz_psum(TM, nsizes)
                     jp0 = g * P
-                    _oz_run(at, b, ps, jp0, d - jp0, 0, KT, m0, TM, n0, nsizes, True)
+                    _oz_run(at, b, ps, jp0, d - jp0, 0, KT, m0, TM, n0, nsizes, True, L)
                     for jj in nl.affine_range(P - 1):
                         jp = jp0 + jj + 1
-                        _oz_run(at, b, ps, jp, d - jp, 0, KT, m0, TM, n0, nsizes, False)
+                        _oz_run(at, b, ps, jp, d - jp, 0, KT, m0, TM, n0, nsizes, False, L)
                     _oz_evict(ps, hi, lo, scale, TM, nsizes)
                 if RP:
                     ps = _oz_psum(TM, nsizes)
                     jp0 = NG * P
-                    _oz_run(at, b, ps, jp0, d - jp0, 0, KT, m0, TM, n0, nsizes, True)
+                    _oz_run(at, b, ps, jp0, d - jp0, 0, KT, m0, TM, n0, nsizes, True, L)
                     for jj in nl.affine_range(RP - 1):
                         jp = jp0 + jj + 1
-                        _oz_run(at, b, ps, jp, d - jp, 0, KT, m0, TM, n0, nsizes, False)
+                        _oz_run(at, b, ps, jp, d - jp, 0, KT, m0, TM, n0, nsizes, False, L)
                     _oz_evict(ps, hi, lo, scale, TM, nsizes)
         for i in range(TM):
             r = m0 + i * 128
@@ -4123,14 +4240,38 @@ if HAS_NKI:
                 nl.store(out[0, r : r + 128, c : c + nsizes[j]], value=hi[i][j])
                 nl.store(out[1, r : r + 128, c : c + nsizes[j]], value=lo[i][j])
 
-    def _oz_mblock(at, b, out, m0, TM, c0, NP):
+    def _oz_mblock(at, b, out, m0, TM, c0, NP, mode):
         """Columns [c0, c0 + NP) of one M block: N super-tiles of two
-        512-column PSUM sub-tiles, then the tail."""
+        512-column PSUM sub-tiles, then the tail. a's slices are kept for
+        all of them when `_oz_keep` allows it at the widest tile."""
         NF = NP // 1024
+        W = 1024 if NF else NP
+        keep = mode != "tile" and _oz_keep(at.shape[0], at.shape[1] // 128, TM, W)[0]
+        ka = {} if keep else None
         for nb in nl.affine_range(NF):
-            _oz_tile(at, b, out, m0, TM, c0 + nb * 1024, [512, 512])
+            _oz_tile(at, b, out, m0, TM, c0 + nb * 1024, [512, 512], mode, ka)
         if NP - NF * 1024:
-            _oz_tile(at, b, out, m0, TM, c0 + NF * 1024, _lnc_sizes(NP - NF * 1024, 512))
+            _oz_tile(at, b, out, m0, TM, c0 + NF * 1024, _lnc_sizes(NP - NF * 1024, 512), mode, ka)
+
+    def _oz_gemm(at, b, mode):
+        """The body of `_ozaki_gemm_kernel` with slice loads `mode`."""
+        Mp = at.shape[2]
+        N = b.shape[2]
+        out = nl.ndarray((2, Mp, N), dtype=nl.float32, buffer=nl.shared_hbm)
+        n_prog = nl.num_programs() if nl.program_ndim() > 0 else 1
+        MT = Mp // 128
+        if n_prog > 1 and MT <= 2 and N >= 2:  # split the columns
+            NPP = (N + n_prog - 1) // n_prog
+            _oz_mblock(at, b, out, 0, MT, nl.program_id(0) * (N - NPP), NPP, mode)
+            return out
+        MPT = (MT + n_prog - 1) // n_prog
+        r0 = nl.program_id(0) * ((MT - MPT) * 128) if n_prog > 1 else 0
+        NB = MPT // 2
+        for mb in nl.affine_range(NB):
+            _oz_mblock(at, b, out, r0 + mb * 256, 2, 0, N, mode)
+        if MPT % 2:
+            _oz_mblock(at, b, out, r0 + NB * 256, 1, 0, N, mode)
+        return out
 
     @nki.jit
     def _ozaki_gemm_kernel(at, b):
@@ -4146,24 +4287,22 @@ if HAS_NKI:
         Every output element gets the same sequence of
         exact group sums and fp32 TwoSums, so the result is bitwise the same
         at LNC=1 and LNC=2 and equals `ozaki.reference_from_digits`.
+        Slice loads: chunks of K tiles with hardware DGE, and slices kept in
+        SBUF across pairs where they fit (#182, `_oz_ld`).
         """
-        Mp = at.shape[2]
-        N = b.shape[2]
-        out = nl.ndarray((2, Mp, N), dtype=nl.float32, buffer=nl.shared_hbm)
-        n_prog = nl.num_programs() if nl.program_ndim() > 0 else 1
-        MT = Mp // 128
-        if n_prog > 1 and MT <= 2 and N >= 2:  # split the columns
-            NPP = (N + n_prog - 1) // n_prog
-            _oz_mblock(at, b, out, 0, MT, nl.program_id(0) * (N - NPP), NPP)
-            return out
-        MPT = (MT + n_prog - 1) // n_prog
-        r0 = nl.program_id(0) * ((MT - MPT) * 128) if n_prog > 1 else 0
-        NB = MPT // 2
-        for mb in nl.affine_range(NB):
-            _oz_mblock(at, b, out, r0 + mb * 256, 2, 0, N)
-        if MPT % 2:
-            _oz_mblock(at, b, out, r0 + NB * 256, 1, 0, N)
-        return out
+        return _oz_gemm(at, b, "hwdge")
+
+    @nki.jit
+    def _ozaki_gemm_auto_kernel(at, b):
+        """`_ozaki_gemm_kernel` with the same loads, the DMA descriptor
+        generation left to the compiler (TRNBLAS_OZAKI_GEMM_LOADS=auto)."""
+        return _oz_gemm(at, b, "auto")
+
+    @nki.jit
+    def _ozaki_gemm_tile_kernel(at, b):
+        """`_ozaki_gemm_kernel` with 0.19.1's loads: a_t and b_t once per
+        (slice pair, K tile) (TRNBLAS_OZAKI_GEMM_LOADS=tile)."""
+        return _oz_gemm(at, b, "tile")
 
     # ---------------------------------------------------------------------------
     # Device split of gemm_fp64 (#123). The fp64 operand arrives as its raw
