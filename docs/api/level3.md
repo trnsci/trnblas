@@ -42,6 +42,13 @@ How it works:
    host, op for op). The digits equal the host split's (as values: a zero
    digit can be −0 on one side and +0 on the other, which no product or
    PSUM sum can see), so the result is bitwise the same either way.
+   The split kernels balance their work across engines (#186). The bitvec
+   steps run on VectorE, the only engine that runs them. The exact
+   multiply / add steps and the casts run on ScalarE. The rounding's small
+   integers are kept in bf16, where VectorE runs faster. The digits are the
+   same bits as before. `TRNBLAS_OZAKI_SPLIT_ENGINES=vector` runs the 0.19.1
+   all-VectorE kernels (`_ozaki_split_vec_kernel`,
+   `_ozaki_split_col_vec_kernel`).
 2. **Slice products (device).** The kernel (`_ozaki_gemm_kernel`) runs the
    k(k+1)/2 pairs (s, t) with s + t ≤ k − 1 as bf16 matmuls with fp32 PSUM
    accumulation. The pairs of one diagonal s + t share a scale, so their K

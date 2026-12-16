@@ -313,16 +313,51 @@ class TestOzakiDeviceSplitSim:
             ("normal", (1, 1), 1, "row"),
         ],
     )
-    def test_digits_equal_host_split(self, kind, shape, k, per):
+    @pytest.mark.parametrize("engines", ["balanced", "vector"])
+    def test_digits_equal_host_split(self, kind, shape, k, per, engines, monkeypatch):
         import numpy as np
 
         from trnblas import ozaki
         from trnblas.nki import dispatch
 
+        monkeypatch.setenv("TRNBLAS_OZAKI_SPLIT_ENGINES", engines)
         X = torch.from_numpy(self._data(kind, shape, per, k))
         d, e = dispatch._oz_device_split(X, k, per)
         ref, e_ref = ozaki.split(X, k, per=per, pad=(128, 128))
         assert np.array_equal(d.float().numpy(), ref.float().numpy())
+        assert np.array_equal(e, e_ref)
+
+    @pytest.mark.parametrize(
+        "kind,shape,k,per,lnc",
+        [
+            ("bits", (3 * 128 + 5, 1206), 8, "col", "2"),
+            ("bits", (3 * 128 + 5, 1030), 8, "row", "2"),
+            ("wide", (300, 700), 4, "col", "1"),
+            ("wide", (260, 600), 7, "row", "1"),
+            ("bits", (200, 241), 12, "col", "1"),
+            ("normal", (130, 140), 1, "row", "1"),
+        ],
+    )
+    def test_split_engines_bitwise(self, kind, shape, k, per, lnc, monkeypatch):
+        """#186: the engine-balanced split kernels give the 0.19.1 kernels'
+        digits bit for bit (signed zeros too), and the host split's: k with
+        and without a rest field, both directions, tails, LNC 1 and 2."""
+        import numpy as np
+
+        from trnblas import ozaki
+        from trnblas.nki import dispatch
+
+        monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+        X = torch.from_numpy(self._data(kind, shape, per, k))
+        got = {}
+        for engines in ("balanced", "vector"):
+            monkeypatch.setenv("TRNBLAS_OZAKI_SPLIT_ENGINES", engines)
+            got[engines] = dispatch._oz_device_split(X, k, per)
+        (d, e), (d0, e0) = got["balanced"], got["vector"]
+        assert torch.equal(d.view(torch.int16), d0.view(torch.int16))
+        assert np.array_equal(e, e0)
+        ref, e_ref = ozaki.split(X, k, per=per, pad=(128, 128))
+        assert torch.equal(d.float(), ref.float())
         assert np.array_equal(e, e_ref)
 
     @pytest.mark.parametrize("lnc", ["1", "2"])
