@@ -4140,6 +4140,10 @@ if HAS_NKI:
                 )
             off += nsizes[j]
 
+    # The load plan of the 0.19.1 kernel: two loads per K tile (`_oz_mm`).
+    # The Ozaki II kernels (`ozaki2_kernels`) pass it to `_oz_run` as is.
+    _OZ_TILE_LOADS = {"mode": "tile"}
+
     def _oz_run(at, b, ps, s, t, k0, n, m0, TM, n0, nsizes, first, L):
         """n K tiles (static n >= 1) of slice pair (s, t) from row k0 into PSUM
         group `ps`, in K order. With `first` the run opens the group: its

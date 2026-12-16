@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `auto` (the same loads, compiler-chosen descriptor generation) or `tile`
     (the 0.19.1 loads). The variants are the new custom ops
     `trnblas::ozaki_gemm_auto` and `trnblas::ozaki_gemm_tile`.
+  - The Ozaki II kernels (`ozaki2_kernels`), which share the matmul runs,
+    keep the 0.19.1 loads.
   - Device timings are pending the next hardware window.
 
 ## [0.19.1] - 2026-12-15
