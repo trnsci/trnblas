@@ -154,6 +154,25 @@ _KERNELS = {
         lambda d: d._ozaki_gemm_kernel,
         lambda: (_bf16(3, 9000 // 128 * 128 + 128, 256), _bf16(3, 9000 // 128 * 128 + 128, 241)),
     ),
+    # Slice loads (#182): both operands' slices kept across pairs (small K,
+    # two N tiles per program), a's kept and b's streamed (TM = 2, W = 1024
+    # at LNC=1), and the other two load variants on the first shape.
+    "ozaki_gemm_kept": (
+        lambda d: d._ozaki_gemm_kernel,
+        lambda: (_bf16(8, 512, 128), _bf16(8, 512, 4096)),
+    ),
+    "ozaki_gemm_a_kept": (
+        lambda d: d._ozaki_gemm_kernel,
+        lambda: (_bf16(8, 1024, 256), _bf16(8, 1024, 1024)),
+    ),
+    "ozaki_gemm_auto": (
+        lambda d: d._ozaki_gemm_auto_kernel,
+        lambda: (_bf16(8, 33 * 128, 384), _bf16(8, 33 * 128, 1300)),
+    ),
+    "ozaki_gemm_tile": (
+        lambda d: d._ozaki_gemm_tile_kernel,
+        lambda: (_bf16(8, 33 * 128, 384), _bf16(8, 33 * 128, 1300)),
+    ),
     # Device split (#123): full and partial row tiles (odd count: the LNC
     # halves share the middle one) and column tiles, k = 8 (3 chunks, no
     # rest field) and k = 3, 12 (rest fields); a single partial tile.
@@ -264,6 +283,10 @@ _LNC2 = {
     "ozaki_gemm_tiny",
     "ozaki_gemm_long_k",
     "ozaki_gemm_col_split",
+    "ozaki_gemm_kept",
+    "ozaki_gemm_a_kept",
+    "ozaki_gemm_auto",
+    "ozaki_gemm_tile",
     "ozaki_emax",
     "ozaki_emax_col",
     "ozaki_split",

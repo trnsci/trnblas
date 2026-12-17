@@ -205,6 +205,65 @@ class TestOzakiSimulator:
         ref = ozaki.reference_from_digits(at, bt)
         assert np.array_equal(got.view(np.int32), ref.view(np.int32))
 
+    # Slice-load variants (#182): (M, K, N, k), the 0.19.1 loads (per pair
+    # and K tile) and the chunked / kept loads at LNC=1. Both slices kept
+    # (KT = 3, 8 with a in two N tiles); a kept and b streamed (KT = 8,
+    # W = 1024); streamed in 16-tile chunks plus a 1-tile remainder (KT = 33,
+    # TM = 2); a kept at long K (k = 2, KT = 70, the LNC=2 column split);
+    # an odd M-tile count with N sub-tiles 512 + 458 in 8-tile chunks.
+    _LOAD_CASES = [
+        ((130, 300, 241, 3), 36, 6),
+        ((128, 512, 2048, 8), 576, 24),
+        ((256, 1024, 1024, 8), 576, 44),
+        ((512, 33 * 128, 490, 3), 792, 72),
+        ((128, 70 * 128, 520, 2), 420, 17),
+        ((640, 64 * 128, 970, 2), 1152, 122),
+    ]
+
+    @pytest.mark.parametrize("lnc", ["1", "2"])
+    @pytest.mark.parametrize("case", _LOAD_CASES, ids=lambda c: "x".join(map(str, c[0])))
+    def test_load_variants_bitwise(self, case, lnc, monkeypatch):
+        """Every slice-load variant of the Ozaki kernel (#182) equals the
+        host reference bit for bit, and the 0.19.1 loads ("tile") at both
+        LNC settings; at LNC=1 the loads are the counted ones."""
+        import numpy as np
+
+        from trnblas import ozaki
+        from trnblas.nki import dispatch
+
+        (M, K, N, k), n_tile, n_new = case
+        monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+        g = torch.Generator().manual_seed(M + K + N)
+        A = torch.randn(M, K, generator=g, dtype=torch.float64)
+        B = torch.randn(K, N, generator=g, dtype=torch.float64)
+        da, db = ozaki.split_a(A, k), ozaki.split_b(B, k)
+        at, bt = ozaki.kmajor(da.d, da.kmajor), ozaki.kmajor(db.d, db.kmajor)
+        ref = ozaki.reference_from_digits(at, bt).view(np.int32)
+        loads = {"tile": 0, "chunk": 0}
+        mm, dma = dispatch._oz_mm, dispatch._oz_dma
+
+        def count_mm(*a):
+            loads["tile"] += 2  # a_t and b_t
+            return mm(*a)
+
+        def count_dma(*a):
+            loads["chunk"] += 1
+            return dma(*a)
+
+        monkeypatch.setattr(dispatch, "_oz_mm", count_mm)
+        monkeypatch.setattr(dispatch, "_oz_dma", count_dma)
+        out = {}
+        for mode in ("tile", "auto", "hwdge"):
+            monkeypatch.setenv("TRNBLAS_OZAKI_GEMM_LOADS", mode)
+            kernel, _ = dispatch._oz_gemm_loads()
+            loads.update(tile=0, chunk=0)
+            out[mode] = dispatch._simulate_bf16(kernel, at, bt).numpy().view(np.int32)
+            assert np.array_equal(out[mode], ref), mode
+            if lnc == "1":
+                want = (n_tile, 0) if mode == "tile" else (0, n_new)
+                assert (loads["tile"], loads["chunk"]) == want, mode
+        assert np.array_equal(out["hwdge"], out["tile"])
+
     def test_gemm_fp64_end_to_end(self):
         from trnblas import gemm_fp64, ozaki
 
