@@ -898,6 +898,30 @@ def _oz_device_block(dg, cache: dict, key: str, kk, xx) -> torch.Tensor:
     return cache[ck]
 
 
+# Slice loads of the Ozaki kernel (#182, `_oz_ld`): TRNBLAS_OZAKI_GEMM_LOADS
+# picks the kernel. "hwdge" (default): chunks of K tiles and slices kept in
+# SBUF across pairs, with hardware DMA descriptor generation; "auto": the same
+# loads, descriptor generation left to the compiler; "tile": the 0.19.1 loads
+# (a_t and b_t once per slice pair and K tile). All three return the same bits.
+_OZ_GEMM_LOADS = {
+    "hwdge": ("_ozaki_gemm_kernel", "ozaki_gemm"),
+    "auto": ("_ozaki_gemm_auto_kernel", "ozaki_gemm_auto"),
+    "tile": ("_ozaki_gemm_tile_kernel", "ozaki_gemm_tile"),
+}
+
+
+def _oz_gemm_loads() -> tuple:
+    """(kernel, native op name) of the Ozaki kernel for TRNBLAS_OZAKI_GEMM_LOADS
+    (read at each launch; default "hwdge")."""
+    v = os.environ.get("TRNBLAS_OZAKI_GEMM_LOADS", "").strip().lower() or "hwdge"
+    if v not in _OZ_GEMM_LOADS:
+        raise ValueError(
+            f"TRNBLAS_OZAKI_GEMM_LOADS must be one of {sorted(_OZ_GEMM_LOADS)}, got {v!r}"
+        )
+    name, op = _OZ_GEMM_LOADS[v]
+    return globals()[name], op
+
+
 def _ozaki_launcher(keep_on_device: bool = False):
     """`ozaki.run`'s launch for one gemm_fp64 call: the NKI kernel on K-major
     device slices (uploaded once when they fit, see `_OZ_RESIDENT_BYTES`), or
@@ -909,14 +933,15 @@ def _ozaki_launcher(keep_on_device: bool = False):
     cache: dict = {}
 
     def launch(da, db, m, kk, n):
+        kernel, op = _oz_gemm_loads()
         if _use_simulator():
             at, bt = ozaki.host_blocks(da, db, m, kk, n)
-            _check_kernel_operands("ozaki_gemm", at, bt)
-            return _simulate_bf16(_ozaki_gemm_kernel, at, bt)
-        _check_kernel_operands("ozaki_gemm", da.d, db.d)
+            _check_kernel_operands(op, at, bt)
+            return _simulate_bf16(kernel, at, bt)
+        _check_kernel_operands(op, da.d, db.d)
         at = _oz_device_block(da, cache, "a", kk, m)
         bt = _oz_device_block(db, cache, "b", kk, n)
-        hilo = _call_kernel(_ozaki_gemm_kernel, "ozaki_gemm", at, bt)
+        hilo = _call_kernel(kernel, op, at, bt)
         return hilo if keep_on_device else _to_host(hilo, "cpu")
 
     return launch
@@ -947,6 +972,30 @@ _OZ_DEVICE_SPLIT = os.environ.get("TRNBLAS_OZAKI_DEVICE_SPLIT", "1").strip().low
 )
 
 
+# Split engines (#186). The split kernels were VectorE-bound on Trn2 (#173:
+# VectorE 98 % busy, ScalarE ~10 %, GpSimd ~12 %; ~130 VectorE instructions
+# per 128 x 512 tile). The default ("balanced") kernels run the exact
+# multiply / add steps and the casts on ScalarE and keep the rounding's small
+# integers in bf16, where VectorE runs 2-4x faster (`_ozs_split_tile`). The
+# bitwise steps stay on VectorE (the only engine that runs them), and so does
+# GpSimd's share: its tensor ops hold the SBUF ports VectorE shares with it.
+# The digits are the same bits. TRNBLAS_OZAKI_SPLIT_ENGINES=vector runs the
+# 0.19.1 kernels (`_ozaki_split_vec_kernel`, `_ozaki_split_col_vec_kernel`).
+_OZ_SPLIT_ENGINES = ("balanced", "vector")
+
+
+def _oz_split_kernel(rows: bool):
+    """(kernel, op) of the device split per row / column, by
+    TRNBLAS_OZAKI_SPLIT_ENGINES (read at each call)."""
+    v = os.environ.get("TRNBLAS_OZAKI_SPLIT_ENGINES", "").strip().lower() or "balanced"
+    if v not in _OZ_SPLIT_ENGINES:
+        raise ValueError(
+            f"TRNBLAS_OZAKI_SPLIT_ENGINES must be one of {_OZ_SPLIT_ENGINES}, got {v!r}"
+        )
+    op = ("ozaki_split" if rows else "ozaki_split_col") + ("_vec" if v == "vector" else "")
+    return globals()[f"_{op}_kernel"], op
+
+
 class _OzNonFinite(Exception):
     """A gemm_fp64 operand has inf / nan (seen by the device split)."""
 
@@ -972,11 +1021,7 @@ def _oz_device_split(X: torch.Tensor, k: int, per: str):
     emax_k, emax_op = (
         (_ozaki_emax_kernel, "ozaki_emax") if rows else (_ozaki_emax_col_kernel, "ozaki_emax_col")
     )
-    split_k, split_op = (
-        (_ozaki_split_kernel, "ozaki_split")
-        if rows
-        else (_ozaki_split_col_kernel, "ozaki_split_col")
-    )
+    split_k, split_op = _oz_split_kernel(rows)
     bits = X.view(torch.int32)  # (R, 2C): a view of the raw bits, no copy
     sim = _use_simulator()
     if sim:
@@ -1006,18 +1051,68 @@ def _oz_device_split(X: torch.Tensor, k: int, per: str):
     return d, e
 
 
+# Split once (#184). In DF-SCF's K = Ym^T Ym, op(A) = Ym.mT and op(B) = Ym:
+# A's rows and B's columns are the same columns of the same matrix, split
+# per column the same way, so the two splits give the same digits and
+# exponents (in the device-split route at alkane20 / alkane40, about 0.11 /
+# 0.87 s per SCF iteration for the second split, #173). When op(A)'s split
+# view is op(B)'s (same storage, offset, shape and strides, split the same
+# way), B reuses A's `Digits`. The launches read the same digits, so the
+# bits do not change. TRNBLAS_OZAKI_SPLIT_ONCE=0 splits both operands.
+_OZ_SPLIT_ONCE = os.environ.get("TRNBLAS_OZAKI_SPLIT_ONCE", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+
+def _oz_split_views(A: torch.Tensor, B: torch.Tensor):
+    """(X, per, kmajor) of A and of B: the matrix each one's split reads and
+    how (the layouts of `ozaki.split_a` / `split_b`: a transposed view
+    splits as is, per column of A.mT / per row of B.mT)."""
+    if A.mT.is_contiguous() and not A.is_contiguous():
+        va = (A.mT, "col", True)
+    else:
+        va = (A, "row", False)
+    if B.mT.is_contiguous() and not B.is_contiguous():
+        vb = (B.mT, "row", False)
+    else:
+        vb = (B, "col", True)
+    return va, vb
+
+
+def _oz_same_split(va, vb) -> bool:
+    """True when the two splits read the same elements the same way."""
+    (Xa, pa, _), (Xb, pb, _) = va, vb
+    return (
+        pa == pb
+        and Xa.dtype == Xb.dtype
+        and Xa.device == Xb.device
+        and Xa.shape == Xb.shape
+        and Xa.stride() == Xb.stride()
+        and Xa.data_ptr() == Xb.data_ptr()
+    )
+
+
 def _ozaki_split_ab(device_split: bool):
     """`ozaki.run`'s splitter: `ozaki.split_a` / `split_b`, with each
     `ozaki.split` call on the device where it applies (same digits, same
     layouts), else on the host after a finiteness check (the device split's
-    inf / nan check is then missing)."""
+    inf / nan check is then missing). When both operands split the same
+    matrix the same way (op(A) = op(B)^T on the same storage), B reuses A's
+    split (`_OZ_SPLIT_ONCE`)."""
     from .. import ozaki
 
     def split_ab(A, B, k, empty):
+        va, vb = _oz_split_views(A, B)
+        once = _OZ_SPLIT_ONCE and _oz_same_split(va, vb)
         if not device_split:
-            return ozaki.split_a(A, k, empty), ozaki.split_b(B, k, empty)
+            da = ozaki.split_a(A, k, empty)
+            return da, (da if once else ozaki.split_b(B, k, empty))
 
         def one(X, per, kmajor):
+            X = X.contiguous()
             got = _oz_device_split(X, k, per)
             if got is None:
                 if not bool(torch.isfinite(X).all()):
@@ -1025,16 +1120,8 @@ def _ozaki_split_ab(device_split: bool):
                 got = ozaki.split(X, k, per=per, pad=(ozaki.TILE_K, ozaki.TILE_K), empty=empty)
             return ozaki.Digits(got[0], got[1], kmajor)
 
-        # the layouts of split_a / split_b: a transposed view splits as is
-        if A.mT.is_contiguous() and not A.is_contiguous():
-            da = one(A.mT, "col", True)
-        else:
-            da = one(A.contiguous(), "row", False)
-        if B.mT.is_contiguous() and not B.is_contiguous():
-            db = one(B.mT, "row", False)
-        else:
-            db = one(B.contiguous(), "col", True)
-        return da, db
+        da = one(*va)
+        return da, (da if once else one(*vb))
 
     return split_ab
 
@@ -1434,10 +1521,14 @@ _KERNEL_DTYPES: dict[str, frozenset] = {
     "j_batched": _FP32_KERNEL_DTYPES,
     "pair_energy_sym": _FP32_KERNEL_DTYPES,
     "ozaki_gemm": frozenset({torch.bfloat16}),  # integer slices, #22
+    "ozaki_gemm_auto": frozenset({torch.bfloat16}),  # its load variants, #182
+    "ozaki_gemm_tile": frozenset({torch.bfloat16}),
     "ozaki_emax": frozenset({torch.int32}),  # raw fp64 bits, #123
     "ozaki_split": frozenset({torch.int32, torch.float32}),  # raw bits + exponent constants
     "ozaki_emax_col": frozenset({torch.int32}),
     "ozaki_split_col": frozenset({torch.int32, torch.float32}),
+    "ozaki_split_vec": frozenset({torch.int32, torch.float32}),
+    "ozaki_split_col_vec": frozenset({torch.int32, torch.float32}),
     # Ozaki II prototype (#132, nki/ozaki2_kernels.py): bf16 residues in,
     # fp32 residues into the device CRT
     **{f"ozaki2_gemm_{f}": frozenset({torch.bfloat16}) for f in ("b7", "b8", "b9")},
@@ -3445,6 +3536,40 @@ def _lnc_sizes(D, T):
     return out
 
 
+# Slice loads of the Ozaki kernel (#182). On Trn2 (#173, window 11) the
+# 0.19 kernel loaded a_t and b_t once per (slice pair, K tile): 72 DMAs
+# per K tile for the 36 pairs of k = 8, each a software-DGE descriptor
+# build on GpSimd (~775 ns), which bound the long-K calls (GpSimd 99 %
+# busy, TensorE 16-68 %). The loads now come in chunks of several K
+# tiles, one DMA per (pair, operand, chunk), with hardware DGE (`mode`
+# "hwdge": a's on the Sync queue, b's on the Scalar queue), and when one
+# tile's slices fit in SBUF they are loaded once and kept for all pairs
+# (a's for every N tile of its M block). Only where the operands come
+# from changes: every nc_matmul has the same operands, `accumulate` flag
+# and order as before, so the PSUM groups, their evictions and the bits
+# are those of 0.19.1. Modes: "hwdge" (default), "auto" (the same loads,
+# the compiler picks the descriptor generation), "tile" (0.19.1's loads).
+_OZ_CHUNK_BYTES = 24 * 1024  # per partition: a streamed chunk of a and b
+_OZ_KEEP_BYTES = 96 * 1024  # per partition: slices kept for a whole tile
+
+
+def _oz_chunk(per):
+    """K tiles per streamed chunk: the largest power of two up to the
+    32-tile PSUM group whose `per` bytes per K tile fit _OZ_CHUNK_BYTES."""
+    c = 32
+    while c > 1 and c * per > _OZ_CHUNK_BYTES:
+        c //= 2
+    return c
+
+
+def _oz_keep(k, KT, TM, W):
+    """(keep a, keep b): slice tiles held in SBUF for the whole tile."""
+    a, b = k * KT * 256 * TM, k * KT * 2 * W
+    if a + b <= _OZ_KEEP_BYTES:
+        return True, True
+    return 2 * a <= _OZ_KEEP_BYTES, False
+
+
 def _lnc_tm(K, itemsize):
     """128-row M tiles per block: up to 4, with the block's A^T at most
     64 KiB per partition (a staged block and the next one's rows can be
@@ -4029,9 +4154,29 @@ if HAS_NKI:
             for _ in range(TM)
         ]
 
+    def _oz_ld(src, s, k0, c, x0, w, keep, eng, mode):
+        """K tiles k0 // 128 .. + c - 1 of slice s of `src` (k, Kp, X),
+        columns x0 .. x0 + w - 1, as (tile, index of K tile k0 // 128 in it).
+        The tile is SBUF (128, n, w): K row r of K tile j at partition r and
+        index j. With `keep` (a dict) each slice is loaded once, all of K."""
+        if keep is not None:
+            if s not in keep:
+                keep[s] = _oz_dma(src, s, 0, src.shape[1] // 128, x0, w, eng, mode)
+            return keep[s], k0 // 128
+        return _oz_dma(src, s, k0, c, x0, w, eng, mode), 0
+
+    def _oz_dma(src, s, k0, c, x0, w, eng, mode):
+        t = nl.ndarray((128, c, w), dtype=src.dtype, buffer=nl.sbuf)
+        v = src[s, k0 : k0 + c * 128, x0 : x0 + w].reshape_dim(0, (c, 128)).permute((1, 0, 2))
+        if mode == "hwdge":
+            nisa.dma_copy(dst=t, src=v, dge_mode=nisa.dge_mode.hwdge, engine=eng)
+        else:
+            nisa.dma_copy(dst=t, src=v)
+        return t
+
     def _oz_mm(at, b, ps, s, t, k0, m0, TM, n0, nsizes, acc):
         """One K tile (rows k0 .. k0 + 127) of slice pair (s, t) into PSUM,
-        accumulating iff `acc`."""
+        accumulating iff `acc`, from its own two loads (mode "tile")."""
         W = sum(nsizes)
         a_t = nl.load(at[s, k0 : k0 + 128, m0 : m0 + 128 * TM])
         b_t = nl.load(b[t, k0 : k0 + 128, n0 : n0 + W])
@@ -4046,34 +4191,70 @@ if HAS_NKI:
                 )
             off += nsizes[j]
 
-    def _oz_run(at, b, ps, s, t, k0, n, m0, TM, n0, nsizes, first):
+    def _oz_mm_at(A, ia, B, ib, ps, TM, nsizes, acc):
+        """`_oz_mm` on loaded tiles: K tile `ia` of A and `ib` of B."""
+        off = 0
+        for j in range(len(nsizes)):
+            for i in range(TM):
+                nisa.nc_matmul(
+                    dst=ps[i][j],
+                    stationary=A[0:128, ia, i * 128 : (i + 1) * 128],
+                    moving=B[0:128, ib, off : off + nsizes[j]],
+                    accumulate=acc,
+                )
+            off += nsizes[j]
+
+    # The load plan of the 0.19.1 kernel: two loads per K tile (`_oz_mm`).
+    # The Ozaki II kernels (`ozaki2_kernels`) pass it to `_oz_run` as is.
+    _OZ_TILE_LOADS = {"mode": "tile"}
+
+    def _oz_run(at, b, ps, s, t, k0, n, m0, TM, n0, nsizes, first, L):
         """n K tiles (static n >= 1) of slice pair (s, t) from row k0 into PSUM
         group `ps`, in K order. With `first` the run opens the group: its
         first K tile overwrites PSUM (accumulate=False) and the rest
         accumulate; on NeuronCore-v3 a matmul may not accumulate onto PSUM
-        set by a non-matmul instruction (trnsci#185)."""
-        if first:
-            _oz_mm(at, b, ps, s, t, k0, m0, TM, n0, nsizes, False)
-            for kk in nl.affine_range(n - 1):
-                _oz_mm(at, b, ps, s, t, k0 + (kk + 1) * 128, m0, TM, n0, nsizes, True)
-        else:
-            for kk in nl.affine_range(n):
-                _oz_mm(at, b, ps, s, t, k0 + kk * 128, m0, TM, n0, nsizes, True)
+        set by a non-matmul instruction (trnsci#185). `L` is the tile's load
+        plan (`_oz_tile`): the K tiles come in chunks of L["chunk"], or from
+        the kept slices L["a"] / L["b"]."""
+        if L["mode"] == "tile":
+            if first:
+                _oz_mm(at, b, ps, s, t, k0, m0, TM, n0, nsizes, False)
+                for kk in nl.affine_range(n - 1):
+                    _oz_mm(at, b, ps, s, t, k0 + (kk + 1) * 128, m0, TM, n0, nsizes, True)
+            else:
+                for kk in nl.affine_range(n):
+                    _oz_mm(at, b, ps, s, t, k0 + kk * 128, m0, TM, n0, nsizes, True)
+            return
+        W = sum(nsizes)
+        mode = L["mode"]
+        for kt in range(0, n, L["chunk"]):
+            c = min(L["chunk"], n - kt)
+            r = k0 + kt * 128
+            A, ia = _oz_ld(at, s, r, c, m0, 128 * TM, L["a"], nisa.engine.sync, mode)
+            B, ib = _oz_ld(b, t, r, c, n0, W, L["b"], nisa.engine.scalar, mode)
+            for kk in range(c):
+                _oz_mm_at(A, ia + kk, B, ib + kk, ps, TM, nsizes, kt + kk > 0 or not first)
 
-    def _oz_tile(at, b, out, m0, TM, n0, nsizes):
+    def _oz_tile(at, b, out, m0, TM, n0, nsizes, mode, keep_a):
         """TM M tiles (128 rows each) x N sub-tiles `nsizes` (each <= 512) of
         the (hi, lo) output, from row m0 and column n0.
 
-        Diagonals d = k-1 .. 0 (smallest first, static); within a diagonal
-        the PSUM groups of `ozaki.diag_groups` run as runtime loops, so the
-        traced code is O(k), not O(groups). With KT >= 32 K tiles, each pair
-        (s, t) = (j, d - j) is its own run of 32-tile groups plus a remainder;
-        with KT < 32, a group holds 32 // KT whole pairs. Each group's integer
-        sum is exact in PSUM and is evicted by `_oz_evict`."""
+        Diagonals d = k-1 .. 0 (smallest first), and within a diagonal the
+        PSUM groups of `ozaki.diag_groups` (all loops unroll at trace time).
+        With KT >= 32 K tiles, each pair (s, t) = (j, d - j) is its own run
+        of 32-tile groups plus a remainder; with KT < 32, a group holds
+        32 // KT whole pairs. Each group's integer sum is exact in PSUM and
+        is evicted by `_oz_evict`. `keep_a` (a dict, or None) holds the M
+        block's kept a slices (`_oz_mblock`); b's are kept per tile when
+        `_oz_keep` says they fit."""
         k = at.shape[0]
         KT = at.shape[1] // 128
         NS = len(nsizes)
         noff = [sum(nsizes[:j]) for j in range(NS)]
+        W = sum(nsizes)
+        kb = _oz_keep(k, KT, TM, W)[1] and keep_a is not None
+        per = (0 if keep_a is not None else 256 * TM) + (0 if kb else 2 * W)
+        L = {"mode": mode, "chunk": _oz_chunk(per), "a": keep_a, "b": {} if kb else None}
         hi = [
             [nl.zeros((128, ns), dtype=nl.float32, buffer=nl.sbuf) for ns in nsizes]
             for _ in range(TM)
@@ -4090,11 +4271,11 @@ if HAS_NKI:
                 for jp in nl.sequential_range(d + 1):
                     for g in nl.sequential_range(G):
                         ps = _oz_psum(TM, nsizes)
-                        _oz_run(at, b, ps, jp, d - jp, g * 32 * 128, 32, m0, TM, n0, nsizes, True)
+                        _oz_run(at, b, ps, jp, d - jp, g * 4096, 32, m0, TM, n0, nsizes, True, L)
                         _oz_evict(ps, hi, lo, scale, TM, nsizes)
                     if R:
                         ps = _oz_psum(TM, nsizes)
-                        _oz_run(at, b, ps, jp, d - jp, G * 32 * 128, R, m0, TM, n0, nsizes, True)
+                        _oz_run(at, b, ps, jp, d - jp, G * 4096, R, m0, TM, n0, nsizes, True, L)
                         _oz_evict(ps, hi, lo, scale, TM, nsizes)
             else:
                 P = 32 // KT
@@ -4103,18 +4284,18 @@ if HAS_NKI:
                 for g in nl.sequential_range(NG):
                     ps = _oz_psum(TM, nsizes)
                     jp0 = g * P
-                    _oz_run(at, b, ps, jp0, d - jp0, 0, KT, m0, TM, n0, nsizes, True)
+                    _oz_run(at, b, ps, jp0, d - jp0, 0, KT, m0, TM, n0, nsizes, True, L)
                     for jj in nl.affine_range(P - 1):
                         jp = jp0 + jj + 1
-                        _oz_run(at, b, ps, jp, d - jp, 0, KT, m0, TM, n0, nsizes, False)
+                        _oz_run(at, b, ps, jp, d - jp, 0, KT, m0, TM, n0, nsizes, False, L)
                     _oz_evict(ps, hi, lo, scale, TM, nsizes)
                 if RP:
                     ps = _oz_psum(TM, nsizes)
                     jp0 = NG * P
-                    _oz_run(at, b, ps, jp0, d - jp0, 0, KT, m0, TM, n0, nsizes, True)
+                    _oz_run(at, b, ps, jp0, d - jp0, 0, KT, m0, TM, n0, nsizes, True, L)
                     for jj in nl.affine_range(RP - 1):
                         jp = jp0 + jj + 1
-                        _oz_run(at, b, ps, jp, d - jp, 0, KT, m0, TM, n0, nsizes, False)
+                        _oz_run(at, b, ps, jp, d - jp, 0, KT, m0, TM, n0, nsizes, False, L)
                     _oz_evict(ps, hi, lo, scale, TM, nsizes)
         for i in range(TM):
             r = m0 + i * 128
@@ -4123,14 +4304,38 @@ if HAS_NKI:
                 nl.store(out[0, r : r + 128, c : c + nsizes[j]], value=hi[i][j])
                 nl.store(out[1, r : r + 128, c : c + nsizes[j]], value=lo[i][j])
 
-    def _oz_mblock(at, b, out, m0, TM, c0, NP):
+    def _oz_mblock(at, b, out, m0, TM, c0, NP, mode):
         """Columns [c0, c0 + NP) of one M block: N super-tiles of two
-        512-column PSUM sub-tiles, then the tail."""
+        512-column PSUM sub-tiles, then the tail. a's slices are kept for
+        all of them when `_oz_keep` allows it at the widest tile."""
         NF = NP // 1024
+        W = 1024 if NF else NP
+        keep = mode != "tile" and _oz_keep(at.shape[0], at.shape[1] // 128, TM, W)[0]
+        ka = {} if keep else None
         for nb in nl.affine_range(NF):
-            _oz_tile(at, b, out, m0, TM, c0 + nb * 1024, [512, 512])
+            _oz_tile(at, b, out, m0, TM, c0 + nb * 1024, [512, 512], mode, ka)
         if NP - NF * 1024:
-            _oz_tile(at, b, out, m0, TM, c0 + NF * 1024, _lnc_sizes(NP - NF * 1024, 512))
+            _oz_tile(at, b, out, m0, TM, c0 + NF * 1024, _lnc_sizes(NP - NF * 1024, 512), mode, ka)
+
+    def _oz_gemm(at, b, mode):
+        """The body of `_ozaki_gemm_kernel` with slice loads `mode`."""
+        Mp = at.shape[2]
+        N = b.shape[2]
+        out = nl.ndarray((2, Mp, N), dtype=nl.float32, buffer=nl.shared_hbm)
+        n_prog = nl.num_programs() if nl.program_ndim() > 0 else 1
+        MT = Mp // 128
+        if n_prog > 1 and MT <= 2 and N >= 2:  # split the columns
+            NPP = (N + n_prog - 1) // n_prog
+            _oz_mblock(at, b, out, 0, MT, nl.program_id(0) * (N - NPP), NPP, mode)
+            return out
+        MPT = (MT + n_prog - 1) // n_prog
+        r0 = nl.program_id(0) * ((MT - MPT) * 128) if n_prog > 1 else 0
+        NB = MPT // 2
+        for mb in nl.affine_range(NB):
+            _oz_mblock(at, b, out, r0 + mb * 256, 2, 0, N, mode)
+        if MPT % 2:
+            _oz_mblock(at, b, out, r0 + NB * 256, 1, 0, N, mode)
+        return out
 
     @nki.jit
     def _ozaki_gemm_kernel(at, b):
@@ -4146,24 +4351,22 @@ if HAS_NKI:
         Every output element gets the same sequence of
         exact group sums and fp32 TwoSums, so the result is bitwise the same
         at LNC=1 and LNC=2 and equals `ozaki.reference_from_digits`.
+        Slice loads: chunks of K tiles with hardware DGE, and slices kept in
+        SBUF across pairs where they fit (#182, `_oz_ld`).
         """
-        Mp = at.shape[2]
-        N = b.shape[2]
-        out = nl.ndarray((2, Mp, N), dtype=nl.float32, buffer=nl.shared_hbm)
-        n_prog = nl.num_programs() if nl.program_ndim() > 0 else 1
-        MT = Mp // 128
-        if n_prog > 1 and MT <= 2 and N >= 2:  # split the columns
-            NPP = (N + n_prog - 1) // n_prog
-            _oz_mblock(at, b, out, 0, MT, nl.program_id(0) * (N - NPP), NPP)
-            return out
-        MPT = (MT + n_prog - 1) // n_prog
-        r0 = nl.program_id(0) * ((MT - MPT) * 128) if n_prog > 1 else 0
-        NB = MPT // 2
-        for mb in nl.affine_range(NB):
-            _oz_mblock(at, b, out, r0 + mb * 256, 2, 0, N)
-        if MPT % 2:
-            _oz_mblock(at, b, out, r0 + NB * 256, 1, 0, N)
-        return out
+        return _oz_gemm(at, b, "hwdge")
+
+    @nki.jit
+    def _ozaki_gemm_auto_kernel(at, b):
+        """`_ozaki_gemm_kernel` with the same loads, the DMA descriptor
+        generation left to the compiler (TRNBLAS_OZAKI_GEMM_LOADS=auto)."""
+        return _oz_gemm(at, b, "auto")
+
+    @nki.jit
+    def _ozaki_gemm_tile_kernel(at, b):
+        """`_ozaki_gemm_kernel` with 0.19.1's loads: a_t and b_t once per
+        (slice pair, K tile) (TRNBLAS_OZAKI_GEMM_LOADS=tile)."""
+        return _oz_gemm(at, b, "tile")
 
     # ---------------------------------------------------------------------------
     # Device split of gemm_fp64 (#123). The fp64 operand arrives as its raw
@@ -4270,11 +4473,26 @@ if HAS_NKI:
     def _ozs_u(W):
         return nl.ndarray((128, W), dtype=nl.uint32, buffer=nl.sbuf)
 
-    def _ozs_split_tile(t, rc, out, r0, c0, ws, k, W):
+    def _ozs_h(W):
+        return nl.ndarray((128, W), dtype=nl.bfloat16, buffer=nl.sbuf)
+
+    def _ozs_split_tile(t, rc, out, r0, c0, ws, k, W, bal):
         """Digits of one (128, W) tile of fp64 bits `t` into
         out[:, r0 : r0 + 128, c0 : c0 + ws]; `rc` = 1003 + e, (128, 1) per
-        row or (128, W) per column."""
+        row or (128, W) per column.
+
+        `bal` (the default kernels, #186): the exact multiply / add steps
+        and the casts run on ScalarE (q2, q3, the exponent word s1, every
+        chunk's uint32 cast, the fields' fp32 casts, the sign), and the
+        small integers of the rounding (F, G, mn, R, r, the signed digit's
+        magnitude and the sign, all of at most 8 bits) are kept in bf16,
+        where VectorE's tensor ops run 2-4x faster. Every value is the same
+        number (exact in each dtype, and every op exact or the rint, which
+        stays on VectorE), so the digits are the same bits. `bal=False` is
+        the 0.19.1 tile, all on VectorE (TRNBLAS_OZAKI_SPLIT_ENGINES=vector)."""
         f, u = _ozs_f, _ozs_u
+        h = _ozs_h if bal else _ozs_f  # small exact integers
+        sc = {"engine": nisa.engine.scalar} if bal else {}
         lo = t[:, 0 : 2 * W : 2]
         hi = t[:, 1 : 2 * W : 2]
         E = u(W)
@@ -4290,12 +4508,15 @@ if HAS_NKI:
             nisa.scalar_tensor_tensor(
                 dst=X, data=E, op0=nl.maximum, operand0=1.0, op1=nl.subtract, operand1=rc
             )
-        b1 = u(W)  # biased fp32 exponent, clamped: 2^-70 and below give zero digits
+        b1 = (f if bal else u)(W)  # biased fp32 exponent, clamped: 2^-70 and below give zero digits
         nisa.tensor_scalar(
             dst=b1, data=X, op0=nl.maximum, operand0=-70.0, op1=nl.add, operand1=127.0
         )
         s1 = u(W)
-        nisa.tensor_scalar(dst=s1, data=b1, op0=nl.left_shift, operand0=23)
+        if bal:  # b1 2^23 (b1 in [57, 146]): the bits of b1 << 23
+            nisa.tensor_scalar(dst=s1, data=b1, op0=nl.multiply, operand0=2.0**23, **sc)
+        else:
+            nisa.tensor_scalar(dst=s1, data=b1, op0=nl.left_shift, operand0=23)
         z = f(W)  # zero / subnormal: no implicit bit
         nisa.tensor_scalar(dst=z, data=E, op0=nl.equal, operand0=0.0)
         a1 = u(W)
@@ -4328,25 +4549,47 @@ if HAS_NKI:
         P1 = f(W)
         nisa.tensor_tensor(dst=P1, data1=q1, data2=S1, op=nl.multiply)
         q2 = f(W)
-        nisa.tensor_scalar(
-            dst=q2,
-            data=m2.view(nl.float32),
-            op0=nl.subtract,
-            operand0=1.0,
-            op1=nl.multiply,
-            operand1=2.0**-23,
-        )
+        if bal:  # m2 2^-23 - 2^-23 = (m2 - 1) 2^-23: both steps exact (Sterbenz)
+            nisa.tensor_scalar(
+                dst=q2,
+                data=m2.view(nl.float32),
+                op0=nl.multiply,
+                operand0=2.0**-23,
+                op1=nl.add,
+                operand1=-(2.0**-23),
+                **sc,
+            )
+        else:
+            nisa.tensor_scalar(
+                dst=q2,
+                data=m2.view(nl.float32),
+                op0=nl.subtract,
+                operand0=1.0,
+                op1=nl.multiply,
+                operand1=2.0**-23,
+            )
         P2 = f(W)
         nisa.tensor_tensor(dst=P2, data1=q2, data2=S1, op=nl.multiply)
         q3 = f(W)
-        nisa.tensor_scalar(
-            dst=q3,
-            data=m3.view(nl.float32),
-            op0=nl.subtract,
-            operand0=1.0,
-            op1=nl.multiply,
-            operand1=2.0**-46,
-        )
+        if bal:
+            nisa.tensor_scalar(
+                dst=q3,
+                data=m3.view(nl.float32),
+                op0=nl.multiply,
+                operand0=2.0**-46,
+                op1=nl.add,
+                operand1=-(2.0**-46),
+                **sc,
+            )
+        else:
+            nisa.tensor_scalar(
+                dst=q3,
+                data=m3.view(nl.float32),
+                op0=nl.subtract,
+                operand0=1.0,
+                op1=nl.multiply,
+                operand1=2.0**-46,
+            )
         P3 = f(W)
         nisa.tensor_tensor(dst=P3, data1=q3, data2=S1, op=nl.multiply)
         # 21-bit chunks of floor(|x| 2^(20 - e + 21 j)), j = 0 .. nch - 1:
@@ -4364,12 +4607,12 @@ if HAS_NKI:
                 c = u(W)
                 dl = f(W)
                 if j == 0:
-                    nisa.tensor_copy(dst=c, src=P)
+                    nisa.tensor_copy(dst=c, src=P, **sc)
                     nisa.scalar_tensor_tensor(
                         dst=dl, data=c, op0=nl.multiply, operand0=-1.0, op1=nl.add, operand1=P
                     )
                 else:
-                    nisa.tensor_scalar(dst=c, data=fr[i], op0=nl.multiply, operand0=2.0**21)
+                    nisa.tensor_scalar(dst=c, data=fr[i], op0=nl.multiply, operand0=2.0**21, **sc)
                     nisa.scalar_tensor_tensor(
                         dst=dl,
                         data=fr[i],
@@ -4416,23 +4659,23 @@ if HAS_NKI:
                 )
             else:
                 nisa.tensor_scalar(dst=g, data=Q[s // 3], op0=nl.bitwise_and, operand0=127)
-            gf = f(W)
-            nisa.tensor_copy(dst=gf, src=g)
+            gf = h(W)
+            nisa.tensor_copy(dst=gf, src=g, **sc)
             F.append(gf)
         low = 14 - 7 * (k % 3)
-        nz = f(W)  # anything below field k nonzero
+        nz = h(W)  # anything below field k nonzero
         if low:
             rest = u(W)
             nisa.tensor_scalar(
                 dst=rest, data=Q[k // 3], op0=nl.bitwise_and, operand0=(1 << low) - 1
             )
             restf = f(W)
-            nisa.tensor_copy(dst=restf, src=rest)
+            nisa.tensor_copy(dst=restf, src=rest, **sc)
             nisa.tensor_tensor(dst=restf, data1=restf, data2=frs, op=nl.maximum)
             nisa.tensor_scalar(dst=nz, data=restf, op0=nl.greater, operand0=0.0)
         else:
             nisa.tensor_scalar(dst=nz, data=frs, op0=nl.greater, operand0=0.0)
-        G = f(W)
+        G = h(W)
         nisa.scalar_tensor_tensor(
             dst=G, data=F[k], op0=nl.multiply, operand0=2.0, op1=nl.add, operand1=nz
         )
@@ -4442,7 +4685,7 @@ if HAS_NKI:
             nisa.scalar_tensor_tensor(
                 dst=v, data=G, op0=nl.multiply, operand0=1.0 / 256, op1=nl.add, operand1=F[s]
             )
-            rv = f(W)  # rint (round half even), exact below 2^22
+            rv = h(W)  # rint (round half even), exact below 2^22; R <= 128
             nisa.tensor_scalar(
                 dst=rv,
                 data=v,
@@ -4453,25 +4696,25 @@ if HAS_NKI:
             )
             Rr[s] = rv
             if s:
-                mn = f(W)
+                mn = h(W)
                 nisa.tensor_scalar(dst=mn, data=G, op0=nl.minimum, operand0=1.0)
-                G2 = f(W)
+                G2 = h(W)
                 nisa.scalar_tensor_tensor(
                     dst=G2, data=F[s], op0=nl.multiply, operand0=2.0, op1=nl.add, operand1=mn
                 )
                 G = G2
         sb = u(W)
         nisa.tensor_scalar(dst=sb, data=hi, op0=nl.right_shift, operand0=31)
-        sg = f(W)  # +1 / -1
+        sg = h(W)  # +1 / -1
         nisa.tensor_scalar(
-            dst=sg, data=sb, op0=nl.multiply, operand0=-2.0, op1=nl.add, operand1=1.0
+            dst=sg, data=sb, op0=nl.multiply, operand0=-2.0, op1=nl.add, operand1=1.0, **sc
         )
         for s in range(k):
             d = nl.ndarray((128, W), dtype=nl.bfloat16, buffer=nl.sbuf)
             if s:
-                r = f(W)
+                r = h(W)
                 nisa.tensor_tensor(dst=r, data1=Rr[s - 1], data2=F[s - 1], op=nl.subtract)
-                dd = f(W)
+                dd = h(W)
                 nisa.scalar_tensor_tensor(
                     dst=dd, data=r, op0=nl.multiply, operand0=-128.0, op1=nl.add, operand1=Rr[s]
                 )
@@ -4480,7 +4723,7 @@ if HAS_NKI:
                 nisa.tensor_tensor(dst=d, data1=Rr[0], data2=sg, op=nl.multiply)
             nl.store(out[s, r0 : r0 + 128, c0 : c0 + ws], value=d[:, 0:ws])
 
-    def _ozs_split_rows(xw, rcs, out, r0, n, k):
+    def _ozs_split_rows(xw, rcs, out, r0, n, k, bal):
         """All column tiles of the 128-row tile from r0 (n real rows)."""
         C = xw.shape[1] // 2
         Cp = out.shape[2]
@@ -4489,16 +4732,16 @@ if HAS_NKI:
         rc = nl.load(rcs[r0 : r0 + 128, 0:1])
         if CF:
             for c in nl.affine_range(CF):
-                _ozs_split_tile(_ozs_tile(xw, r0, n, c * W, W, W), rc, out, r0, c * W, W, k, W)
+                t = _ozs_tile(xw, r0, n, c * W, W, W)
+                _ozs_split_tile(t, rc, out, r0, c * W, W, k, W, bal)
         if Cp - CF * W:
             # The tail tile at its stored width, C - CF W rounded up to 128
             # (#170), as in the split-col kernel (#168).
             Wt = _ozs_col_width(C - CF * W)
             t = _ozs_tile(xw, r0, n, CF * W, C - CF * W, Wt)
-            _ozs_split_tile(t, rc, out, r0, CF * W, Cp - CF * W, k, Wt)
+            _ozs_split_tile(t, rc, out, r0, CF * W, Cp - CF * W, k, Wt, bal)
 
-    @nki.jit
-    def _ozaki_split_kernel(xw, rcs):
+    def _ozs_split_row_kernel(xw, rcs, bal):
         """Device split of `trnblas.gemm_fp64` (#123): the digits of
         `ozaki.split(X, k, per="row", pad=(128, 128))` from the raw bits.
 
@@ -4518,10 +4761,20 @@ if HAS_NKI:
         r0, MPT, rt, tail = _ozs_range(R, 128)
         if MPT:
             for i in nl.affine_range(MPT):
-                _ozs_split_rows(xw, rcs, out, r0 + i * 128, 128, k)
+                _ozs_split_rows(xw, rcs, out, r0 + i * 128, 128, k, bal)
         if tail:
-            _ozs_split_rows(xw, rcs, out, rt, tail, k)
+            _ozs_split_rows(xw, rcs, out, rt, tail, k, bal)
         return out
+
+    @nki.jit
+    def _ozaki_split_kernel(xw, rcs):
+        """`_ozs_split_row_kernel` with the engine-balanced tile (#186)."""
+        return _ozs_split_row_kernel(xw, rcs, True)
+
+    @nki.jit
+    def _ozaki_split_vec_kernel(xw, rcs):
+        """`_ozs_split_row_kernel` with the 0.19.1 tile, all on VectorE."""
+        return _ozs_split_row_kernel(xw, rcs, False)
 
     def _ozs_emax_cols(xw, out, c0, cw, W):
         """out[0, c0 : c0 + cw] = max biased exponent of each column (fp32)."""
@@ -4571,7 +4824,7 @@ if HAS_NKI:
             _ozs_emax_cols(xw, out, ct, tail, W)
         return out
 
-    def _ozs_split_cols(xw, rcs, out, c0, cw, ws, k, W, rows):
+    def _ozs_split_cols(xw, rcs, out, c0, cw, ws, k, W, rows, bal):
         """The W-column tile from c0 (cw real columns, ws stored), for the row
         tiles `rows` = (first row, full tiles, tail start, tail rows)."""
         r0, RTn, rt, tail = rows
@@ -4582,12 +4835,13 @@ if HAS_NKI:
         if RTn:
             for r in nl.affine_range(RTn):
                 rr = r0 + r * 128
-                _ozs_split_tile(_ozs_tile(xw, rr, 128, c0, cw, W), rc, out, rr, c0, ws, k, W)
+                t = _ozs_tile(xw, rr, 128, c0, cw, W)
+                _ozs_split_tile(t, rc, out, rr, c0, ws, k, W, bal)
         if tail:
-            _ozs_split_tile(_ozs_tile(xw, rt, tail, c0, cw, W), rc, out, rt, c0, ws, k, W)
+            t = _ozs_tile(xw, rt, tail, c0, cw, W)
+            _ozs_split_tile(t, rc, out, rt, c0, ws, k, W, bal)
 
-    @nki.jit
-    def _ozaki_split_col_kernel(xw, rcs):
+    def _ozs_split_col_kernel(xw, rcs, bal):
         """`_ozaki_split_kernel` per column: the digits of
         `ozaki.split(X, k, per="col", pad=(128, 128))`, in X's layout (so B's
         are K-major as the GEMM kernel takes them). `rcs` (k, Cp) fp32 holds
@@ -4604,14 +4858,14 @@ if HAS_NKI:
         Cp = ((C + 127) // 128) * 128
         out = nl.ndarray((k, Rp, Cp), dtype=nl.bfloat16, buffer=nl.shared_hbm)
         if C <= W:
-            _ozs_split_cols(xw, rcs, out, 0, C, Cp, k, W, _ozs_range(R, 128))
+            _ozs_split_cols(xw, rcs, out, 0, C, Cp, k, W, _ozs_range(R, 128), bal)
             return out
         RT = R // 128
         c0, NCT, cs = _ozs_share(C, W)
         if NCT:
             for c in nl.affine_range(NCT):
                 _ozs_split_cols(
-                    xw, rcs, out, c0 + c * W, W, W, k, W, (0, RT, RT * 128, R - RT * 128)
+                    xw, rcs, out, c0 + c * W, W, W, k, W, (0, RT, RT * 128, R - RT * 128), bal
                 )
         # The rest, split by row tiles (#166, #168): `_ozs_range(C, W)` would
         # give an odd middle tile and the tail to every program over all the
@@ -4621,13 +4875,23 @@ if HAS_NKI:
         rows = _ozs_range(R, 128)
         ct = (C // W) * W
         for c in range(cs, ct, W):
-            _ozs_split_cols(xw, rcs, out, c, W, W, k, W, rows)
+            _ozs_split_cols(xw, rcs, out, c, W, W, k, W, rows, bal)
         if C - ct:
             # The tail tile at its stored width, C - ct rounded up to 128
             # (#168), as for C <= W: the columns past it were never stored.
             Wt = _ozs_col_width(C - ct)
-            _ozs_split_cols(xw, rcs, out, ct, C - ct, Cp - ct, k, Wt, rows)
+            _ozs_split_cols(xw, rcs, out, ct, C - ct, Cp - ct, k, Wt, rows, bal)
         return out
+
+    @nki.jit
+    def _ozaki_split_col_kernel(xw, rcs):
+        """`_ozs_split_col_kernel` with the engine-balanced tile (#186)."""
+        return _ozs_split_col_kernel(xw, rcs, True)
+
+    @nki.jit
+    def _ozaki_split_col_vec_kernel(xw, rcs):
+        """`_ozs_split_col_kernel` with the 0.19.1 tile, all on VectorE."""
+        return _ozs_split_col_kernel(xw, rcs, False)
 
     @nki.jit
     def _mp2_energy_kernel(T_flat, eps_occ_chunk, eps_occ_full, eps_vir_col, eps_vir_row):

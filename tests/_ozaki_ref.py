@@ -112,6 +112,8 @@ def device_split_ops() -> dict:
         "ozaki_emax_col": emax_col,
         "ozaki_split": split,
         "ozaki_split_col": split_col,
+        "ozaki_split_vec": split,
+        "ozaki_split_col_vec": split_col,
     }
 
 
@@ -120,4 +122,6 @@ DEVICE_SPLIT_KERNELS = (
     "_ozaki_emax_col_kernel",
     "_ozaki_split_kernel",
     "_ozaki_split_col_kernel",
+    "_ozaki_split_vec_kernel",
+    "_ozaki_split_col_vec_kernel",
 )
