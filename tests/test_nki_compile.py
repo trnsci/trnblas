@@ -173,6 +173,15 @@ _KERNELS = {
         lambda d: d._ozaki_split_col_kernel,
         lambda: (_i32(8400, 2 * 241), _f32(8, 256)),
     ),
+    # The 0.19.1 split kernels, all on VectorE (TRNBLAS_OZAKI_SPLIT_ENGINES=vector).
+    "ozaki_split_vec": (
+        lambda d: d._ozaki_split_vec_kernel,
+        lambda: (_i32(3 * 128 + 5, 2 * 1100), _f32(4 * 128, 8)),
+    ),
+    "ozaki_split_col_vec": (
+        lambda d: d._ozaki_split_col_vec_kernel,
+        lambda: (_i32(300, 2 * 1100), _f32(12, 1152)),
+    ),
     # The split-col program split by C (#166, #168): one partial column tile
     # (C=8); one full tile and a tail (520, 1000); two full tiles (1024), and
     # a tail (1030, 1206); three, an odd count (1536), and a tail (2047). An
@@ -262,6 +271,8 @@ _LNC2 = {
     "ozaki_split_tiny",
     "ozaki_split_col",
     "ozaki_split_col_narrow",
+    "ozaki_split_vec",
+    "ozaki_split_col_vec",
     *(f"ozaki_split_col_c{c}" for c in _SPLIT_COL_CS),
     *(f"ozaki_split_row_c{c}" for c in _SPLIT_ROW_CS),
     *(k for k in _KERNELS if k.startswith("ozaki2_")),

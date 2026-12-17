@@ -132,6 +132,17 @@ def ozaki_split_col(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
     return _alloc.run(_d._ozaki_split_col_kernel, xw, rcs)
 
 
+# The 0.19.1 split kernels, all on VectorE (TRNBLAS_OZAKI_SPLIT_ENGINES=vector).
+@nki_op("trnblas::ozaki_split_vec", mutates_args={}, fake_fn=_ozaki_split_fake)
+def ozaki_split_vec(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_split_vec_kernel, xw, rcs)
+
+
+@nki_op("trnblas::ozaki_split_col_vec", mutates_args={}, fake_fn=_ozaki_split_col_fake)
+def ozaki_split_col_vec(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_split_col_vec_kernel, xw, rcs)
+
+
 # ── Ozaki II prototype (#132) ────────────────────────────────────────────────
 # One residue-GEMM op and one device-CRT op per moduli family; the kernels
 # live in `ozaki2_kernels.py`.
@@ -305,6 +316,8 @@ OPS = {
     "ozaki_split": ozaki_split,
     "ozaki_emax_col": ozaki_emax_col,
     "ozaki_split_col": ozaki_split_col,
+    "ozaki_split_vec": ozaki_split_vec,
+    "ozaki_split_col_vec": ozaki_split_col_vec,
     **{k: v for fam in ("b7", "b8", "b9") for k, v in _register_ozaki2(fam).items()},
 }
 
