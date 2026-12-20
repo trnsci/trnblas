@@ -38,10 +38,14 @@ EXPECTED_OPS = GEMM_OPS | {
     "j_batched",
     "pair_energy_sym",
     "ozaki_gemm",
+    "ozaki_gemm_auto",
+    "ozaki_gemm_tile",
     "ozaki_emax",
     "ozaki_emax_col",
     "ozaki_split",
     "ozaki_split_col",
+    "ozaki_split_vec",
+    "ozaki_split_col_vec",
     *(f"ozaki2_{kind}_{fam}" for kind in ("gemm", "crt", "fused") for fam in ("b7", "b8", "b9")),
 }
 
@@ -460,6 +464,8 @@ def native_stub(monkeypatch):
         "_batched_pair_kernel",
         "_j_batched_kernel",
         "_ozaki_gemm_kernel",
+        "_ozaki_gemm_auto_kernel",
+        "_ozaki_gemm_tile_kernel",
         *DEVICE_SPLIT_KERNELS,
     ):
         monkeypatch.setattr(dispatch, name, sentinel(name), raising=False)
@@ -495,9 +501,8 @@ def native_stub(monkeypatch):
     ops["pair_energy_sym"] = rec(
         "pair_energy_sym", lambda bi, Bw, eoi, eow, vc, vr: torch.zeros(pair, Bw.shape[0])
     )
-    ops["ozaki_gemm"] = rec(
-        "ozaki_gemm", lambda at, b: torch.from_numpy(ozaki.reference_from_digits(at, b))
-    )
+    for name in ("ozaki_gemm", "ozaki_gemm_auto", "ozaki_gemm_tile"):  # slice loads, #182
+        ops[name] = rec(name, lambda at, b: torch.from_numpy(ozaki.reference_from_digits(at, b)))
     for name, fn in device_split_ops().items():
         ops[name] = rec(name, fn)
     # the gemm_fp64 device combine (#125) launches through fp64_kernels.call
@@ -581,6 +586,48 @@ class TestHostWrappersOnNativePath:
         split = ["ozaki_emax", "ozaki_split", "ozaki_emax_col", "ozaki_split_col"]
         assert native_stub == [*split, "ozaki_gemm", "fp64_ff_bits"]
         assert torch.equal(out, ozaki.reference_gemm(A, B))
+
+    @pytest.mark.parametrize(
+        "env,sfx", [("", ""), ("balanced", ""), (" Vector ", "_vec"), ("vector", "_vec")]
+    )
+    def test_gemm_fp64_split_engines_env_picks_the_ops(self, native_stub, monkeypatch, env, sfx):
+        """TRNBLAS_OZAKI_SPLIT_ENGINES (#186): the balanced split ops by
+        default, the 0.19.1 ones under "vector"; the same digits."""
+        monkeypatch.setenv("TRNBLAS_OZAKI_SPLIT_ENGINES", env)
+        A = torch.randn(130, 300, dtype=torch.float64)
+        B = torch.randn(300, 70, dtype=torch.float64)
+        out = trnblas.gemm_fp64(A, B)
+        split = ["ozaki_emax", f"ozaki_split{sfx}", "ozaki_emax_col", f"ozaki_split_col{sfx}"]
+        assert native_stub == [*split, "ozaki_gemm", "fp64_ff_bits"]
+        assert torch.equal(out, ozaki.reference_gemm(A, B))
+
+    def test_split_engines_env_rejects_unknown(self, monkeypatch):
+        monkeypatch.setenv("TRNBLAS_OZAKI_SPLIT_ENGINES", "gpsimd")
+        with pytest.raises(ValueError, match="TRNBLAS_OZAKI_SPLIT_ENGINES"):
+            dispatch._oz_split_kernel(True)
+
+    @pytest.mark.parametrize(
+        "value,op",
+        [
+            ("", "ozaki_gemm"),
+            ("hwdge", "ozaki_gemm"),
+            (" Auto ", "ozaki_gemm_auto"),
+            ("tile", "ozaki_gemm_tile"),
+        ],
+    )
+    def test_gemm_fp64_loads_env_picks_the_kernel(self, native_stub, monkeypatch, value, op):
+        """TRNBLAS_OZAKI_GEMM_LOADS (#182) picks the slice-load variant per launch."""
+        monkeypatch.setenv("TRNBLAS_OZAKI_GEMM_LOADS", value)
+        A = torch.randn(130, 300, dtype=torch.float64)
+        B = torch.randn(300, 70, dtype=torch.float64)
+        out = trnblas.gemm_fp64(A, B)
+        assert [c for c in native_stub if c.startswith("ozaki_gemm")] == [op]
+        assert torch.equal(out, ozaki.reference_gemm(A, B))
+
+    def test_gemm_fp64_loads_env_rejects_unknown(self, native_stub, monkeypatch):
+        monkeypatch.setenv("TRNBLAS_OZAKI_GEMM_LOADS", "chunk")
+        with pytest.raises(ValueError, match="TRNBLAS_OZAKI_GEMM_LOADS"):
+            dispatch._oz_gemm_loads()
 
     def test_gemm_fp64_ozaki2_uses_residue_and_crt_ops(self, native_stub):
         A = torch.randn(130, 300, dtype=torch.float64)
@@ -764,6 +811,8 @@ class TestLazyRegistration:
         assert fake("ozaki_emax_col")(meta(300, 482)).shape == (1, 241)
         assert fake("ozaki_split")(meta(300, 482), meta(384, 8)).shape == (8, 384, 256)
         assert fake("ozaki_split_col")(meta(300, 482), meta(8, 256)).shape == (8, 384, 256)
+        assert fake("ozaki_split_vec")(meta(300, 482), meta(384, 8)).shape == (8, 384, 256)
+        assert fake("ozaki_split_col_vec")(meta(300, 482), meta(8, 256)).shape == (8, 384, 256)
         assert fake("ozaki2_gemm_b7")(meta(16, 256, 384), meta(16, 256, 241)).shape == (
             16,
             384,

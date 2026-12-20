@@ -53,11 +53,15 @@ ALLOWED = {
     "j_batched": FP32,
     "pair_energy_sym": FP32,
     "ozaki_gemm": frozenset({BF16}),  # integer slices only (#22)
+    "ozaki_gemm_auto": frozenset({BF16}),  # its slice-load variants (#182)
+    "ozaki_gemm_tile": frozenset({BF16}),
     # device split (#123): raw fp64 bits as int32, fp32 exponent constants
     "ozaki_emax": frozenset({torch.int32}),
     "ozaki_emax_col": frozenset({torch.int32}),
     "ozaki_split": frozenset({torch.int32, F32}),
     "ozaki_split_col": frozenset({torch.int32, F32}),
+    "ozaki_split_vec": frozenset({torch.int32, F32}),
+    "ozaki_split_col_vec": frozenset({torch.int32, F32}),
     # Ozaki II (#132): bf16 residues into the residue GEMM, fp32 residues into the CRT
     **{f"ozaki2_gemm_{f}": frozenset({BF16}) for f in ("b7", "b8", "b9")},
     **{f"ozaki2_crt_{f}": FP32 for f in ("b7", "b8", "b9")},

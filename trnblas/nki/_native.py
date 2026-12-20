@@ -90,6 +90,21 @@ def ozaki_gemm(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return _alloc.run(_d._ozaki_gemm_kernel, at, b)
 
 
+def _fake_ozaki_gemm(at, b):
+    return at.new_empty((2, at.shape[2], b.shape[2]), dtype=torch.float32)
+
+
+# The kernel's slice-load variants (#182, TRNBLAS_OZAKI_GEMM_LOADS): same bits.
+@nki_op("trnblas::ozaki_gemm_auto", mutates_args={}, fake_fn=_fake_ozaki_gemm)
+def ozaki_gemm_auto(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_gemm_auto_kernel, at, b)
+
+
+@nki_op("trnblas::ozaki_gemm_tile", mutates_args={}, fake_fn=_fake_ozaki_gemm)
+def ozaki_gemm_tile(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_gemm_tile_kernel, at, b)
+
+
 @nki_op(
     "trnblas::ozaki_emax",
     mutates_args={},
@@ -130,6 +145,17 @@ def _ozaki_split_col_fake(xw, rcs):
 def ozaki_split_col(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
     # Gridless: at LNC=2 the two programs split the column tiles by program_id.
     return _alloc.run(_d._ozaki_split_col_kernel, xw, rcs)
+
+
+# The 0.19.1 split kernels, all on VectorE (TRNBLAS_OZAKI_SPLIT_ENGINES=vector).
+@nki_op("trnblas::ozaki_split_vec", mutates_args={}, fake_fn=_ozaki_split_fake)
+def ozaki_split_vec(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_split_vec_kernel, xw, rcs)
+
+
+@nki_op("trnblas::ozaki_split_col_vec", mutates_args={}, fake_fn=_ozaki_split_col_fake)
+def ozaki_split_col_vec(xw: torch.Tensor, rcs: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_split_col_vec_kernel, xw, rcs)
 
 
 # ── Ozaki II prototype (#132) ────────────────────────────────────────────────
@@ -301,10 +327,14 @@ OPS = {
     "j_batched": j_batched,
     "pair_energy_sym": pair_energy_sym,
     "ozaki_gemm": ozaki_gemm,
+    "ozaki_gemm_auto": ozaki_gemm_auto,
+    "ozaki_gemm_tile": ozaki_gemm_tile,
     "ozaki_emax": ozaki_emax,
     "ozaki_split": ozaki_split,
     "ozaki_emax_col": ozaki_emax_col,
     "ozaki_split_col": ozaki_split_col,
+    "ozaki_split_vec": ozaki_split_vec,
+    "ozaki_split_col_vec": ozaki_split_col_vec,
     **{k: v for fam in ("b7", "b8", "b9") for k, v in _register_ozaki2(fam).items()},
 }
 

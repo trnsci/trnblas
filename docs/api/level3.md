@@ -42,12 +42,27 @@ How it works:
    host, op for op). The digits equal the host split's (as values: a zero
    digit can be −0 on one side and +0 on the other, which no product or
    PSUM sum can see), so the result is bitwise the same either way.
+   The split kernels balance their work across engines (#186). The bitvec
+   steps run on VectorE, the only engine that runs them. The exact
+   multiply / add steps and the casts run on ScalarE. The rounding's small
+   integers are kept in bf16, where VectorE runs faster. The digits are the
+   same bits as before. `TRNBLAS_OZAKI_SPLIT_ENGINES=vector` runs the 0.19.1
+   all-VectorE kernels (`_ozaki_split_vec_kernel`,
+   `_ozaki_split_col_vec_kernel`).
 2. **Slice products (device).** The kernel (`_ozaki_gemm_kernel`) runs the
    k(k+1)/2 pairs (s, t) with s + t ≤ k − 1 as bf16 matmuls with fp32 PSUM
    accumulation. The pairs of one diagonal s + t share a scale, so their K
    tiles are laid end to end and cut into PSUM groups of at most 4096 terms:
    4096 · 64 · 64 = 2²⁴, so every group sum is an exact integer. When K < 4096,
-   one group holds several pairs.
+   one group holds several pairs. The slices come into SBUF in chunks of up
+   to 32 K tiles, one DMA per (pair, operand, chunk), with hardware DMA
+   descriptor generation. When one output tile's slices fit in SBUF, each
+   slice is loaded once and serves every pair (#182). The matmuls and their
+   order do not change, so neither do the bits.
+   `TRNBLAS_OZAKI_GEMM_LOADS` selects the loads:
+   - `hwdge` (default): the loads above;
+   - `auto`: the same loads, with the descriptor generation left to the compiler;
+   - `tile`: the 0.19.1 loads, two per slice pair and K tile.
 3. **Eviction (device).** Each group is scaled by 2^(7(k−1−d)) on its way out
    of PSUM and folded into an SBUF fp32 TwoSum (hi, lo) pair on VectorE,
    diagonals smallest first.
@@ -95,6 +110,12 @@ Properties:
   does); slices that are not K-major are transposed on the device (about
   500 GB/s). The raw fp64 bits are never transposed on the device: a device
   `permute(...).contiguous()` of int32 bit patterns did not preserve them.
+- **One split for a Gram product (#184).** When op(A) = op(B)ᵀ on the same
+  storage (`gemm_fp64(Y, Y, transA=True)`, `gemm_fp64(Y.mT, Y)`, or
+  `gemm_fp64(Z, Z, transB=True)`), both operands split the same matrix the
+  same way. B then reuses A's slices and exponents: one split instead of
+  two, with the same bits. Equal values in other storage are still split
+  twice. `TRNBLAS_OZAKI_SPLIT_ONCE=0` splits both operands.
 - **Host split fallback.** The host split (`trnblas.ozaki.split`, same
   digits) runs under `TRNBLAS_OZAKI_DEVICE_SPLIT=0`, for an operand whose raw
   bits or digit stack reach 2 GiB (#112), and for an operand with a row of A
