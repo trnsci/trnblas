@@ -25,6 +25,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     second split makes. The CPU tests check bitwise equality with and
     without the reuse. `TRNBLAS_OZAKI_SPLIT_ONCE=0` splits both operands.
   - Device timings are pending the next hardware window.
+- The `gemm_fp64` device split kernels (`_ozaki_split_kernel`,
+  `_ozaki_split_col_kernel`) spread their work across more engines (#186,
+  #173 item 2).
+  - **Why.** On Trn2 (#173) the split kernels were VectorE-bound: VectorE
+    was 98 % busy, ScalarE about 10 % and GpSimd about 12 %. That is about
+    136 VectorE instructions per 128 × 512 tile at `slices=8`.
+  - **ScalarE.** It now runs the exact multiply / add steps and the casts,
+    22 instructions per tile at `slices=8`:
+    - the two low fraction pieces;
+    - the exponent word (b1 · 2^23 instead of `b1 << 23`);
+    - every 21-bit chunk's uint32 cast, which the floor correction makes
+      right for either rounding;
+    - the 7-bit fields' casts and the sign.
+  - **bf16.** The rounding's small integers (the fields, carries,
+    remainders, the digit before its sign, and the sign) are kept in bf16.
+    All are at most 8 bits, so they are exact there, and VectorE's all-bf16
+    modes run those ops 2–4x faster.
+  - **What stays.** The bitvec steps stay on VectorE, the only engine that
+    runs them, and so does the rint step. GpSimd is not used: its tensor
+    ops hold the SBUF ports VectorE shares with it.
+  - **The bits are unchanged.** Every value is the same number in each
+    dtype, and every moved op is exact. The simulator tests check the
+    digits bit for bit against the 0.19.1 kernels and the host split.
+  - **`TRNBLAS_OZAKI_SPLIT_ENGINES=vector`** runs the 0.19.1 kernels, as
+    the new custom ops `trnblas::ozaki_split_vec` and
+    `trnblas::ozaki_split_col_vec`.
+  - Expected: about 13–20 % less VectorE time per split tile. Device
+    timings are pending the next hardware window.
 
 ## [0.19.1] - 2026-12-15
 
