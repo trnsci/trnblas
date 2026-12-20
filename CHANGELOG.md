@@ -9,6 +9,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `gemm_fp64` splits a Gram product's operand once (#184, #173 item 5).
+  - **The case.** In DF-SCF's K = Ym^T Ym, op(A) = Ym.mT and op(B) = Ym.
+    A's per-row split through its transposed view and B's per-column split
+    are the same split of Ym, with the same digits and exponents. The second
+    split (raw-bit upload, `ozaki_emax_col` and `ozaki_split_col` on the
+    device) was redundant: #173 estimates it at about 0.11 / 0.87 s per SCF
+    iteration at alkane20 / alkane40.
+  - **The check.** When both operands' splits read the same view (same
+    storage, offset, shape, strides and dtype) the same way, B reuses A's
+    slices. This covers op(A) = op(B)^T on one storage, in either
+    orientation, with the device split or the host split. Equal values in
+    other storage are still split twice.
+  - **The bits are unchanged**, since the reused digits are those the
+    second split makes. The CPU tests check bitwise equality with and
+    without the reuse. `TRNBLAS_OZAKI_SPLIT_ONCE=0` splits both operands.
+  - Device timings are pending the next hardware window.
+- The `gemm_fp64` device split kernels (`_ozaki_split_kernel`,
+  `_ozaki_split_col_kernel`) spread their work across more engines (#186,
+  #173 item 2).
+  - **Why.** On Trn2 (#173) the split kernels were VectorE-bound: VectorE
+    was 98 % busy, ScalarE about 10 % and GpSimd about 12 %. That is about
+    136 VectorE instructions per 128 × 512 tile at `slices=8`.
+  - **ScalarE.** It now runs the exact multiply / add steps and the casts,
+    22 instructions per tile at `slices=8`:
+    - the two low fraction pieces;
+    - the exponent word (b1 · 2^23 instead of `b1 << 23`);
+    - every 21-bit chunk's uint32 cast, which the floor correction makes
+      right for either rounding;
+    - the 7-bit fields' casts and the sign.
+  - **bf16.** The rounding's small integers (the fields, carries,
+    remainders, the digit before its sign, and the sign) are kept in bf16.
+    All are at most 8 bits, so they are exact there, and VectorE's all-bf16
+    modes run those ops 2–4x faster.
+  - **What stays.** The bitvec steps stay on VectorE, the only engine that
+    runs them, and so does the rint step. GpSimd is not used: its tensor
+    ops hold the SBUF ports VectorE shares with it.
+  - **The bits are unchanged.** Every value is the same number in each
+    dtype, and every moved op is exact. The simulator tests check the
+    digits bit for bit against the 0.19.1 kernels and the host split.
+  - **`TRNBLAS_OZAKI_SPLIT_ENGINES=vector`** runs the 0.19.1 kernels, as
+    the new custom ops `trnblas::ozaki_split_vec` and
+    `trnblas::ozaki_split_col_vec`.
+  - Expected: about 13–20 % less VectorE time per split tile. Device
+    timings are pending the next hardware window.
 - The `gemm_fp64` slice-product kernel (`_ozaki_gemm_kernel`) loads its
   slices in fewer, larger DMAs, with hardware descriptor generation (#182).
   - **Why.** On Trn2 (#173) it loaded `a_t` and `b_t` once per (slice pair,
