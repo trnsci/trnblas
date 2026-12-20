@@ -249,3 +249,67 @@ class TestParallelHalfTransform:
         part = tp._half_transform_part(C, eri, (0, nb), torch.device("cpu"), True, nb)
         torch.testing.assert_close(part, ref, rtol=1e-5, atol=1e-4)
         assert D._out_block(nocc, nb * naux, 4)  # the blocked branch ran
+
+
+class TestDeviceSpanTestShapes:
+    """The device span tests' shapes (test_neuron_span_device.py) at the real
+    sizes, on meta tensors: each still exercises its rule (#156 lowered their
+    memory peaks)."""
+
+    N_BAD = 8_389_632  # 32 MiB + 4 KiB fp32 rows
+
+    @pytest.fixture(autouse=True)
+    def _device(self, monkeypatch):
+        monkeypatch.setattr(D, "_is_neuron", lambda t: True)
+
+    def test_long_result_rows_is_the_result_rule_only(self):
+        A = torch.empty(128, 64, device="meta")
+        B = torch.empty(64, self.N_BAD, device="meta")
+        assert not D._span_block(A) and not D._span_block(B)
+        assert D._out_block(128, self.N_BAD, 4)
+        assert D._neuron_mm_unsafe(A, B)
+
+    def test_batched_gemm_is_the_b_rule(self):
+        A = torch.empty(1, 32, 128, device="meta")
+        B = torch.empty(1, 128, self.N_BAD, device="meta")
+        assert D._batched_block(B) and not D._out_block(32, self.N_BAD, 4)
+        assert D._neuron_mm_unsafe(A, B)
+
+
+class TestHeadroomRetry:
+    """`_headroom` of the device span tests (#156): one more run after an
+    NRT_RESOURCE failure, then a skip; every other failure propagates."""
+
+    @staticmethod
+    def _wrapped(errors):
+        from test_neuron_span_device import _headroom
+
+        calls = []
+
+        @_headroom
+        def body(x):
+            calls.append(x)
+            if errors:
+                raise errors.pop(0)
+            return x
+
+        return body, calls
+
+    def test_passes_on_the_retry(self):
+        nrt = RuntimeError("lazy::AllocBind: NRT_RESOURCE on retry after drain")
+        body, calls = self._wrapped([nrt])
+        assert body(7) == 7 and calls == [7, 7]
+
+    def test_skips_after_two(self):
+        nrt = RuntimeError("lazy::AllocBind: NRT_RESOURCE on retry after drain\nmore")
+        body, calls = self._wrapped([nrt, nrt])
+        with pytest.raises(pytest.skip.Exception, match="NRT_RESOURCE twice"):
+            body(1)
+        assert calls == [1, 1]
+
+    @pytest.mark.parametrize("err", [AssertionError("rel"), RuntimeError("NRT_TIMEOUT")])
+    def test_other_failures_fail(self, err):
+        body, calls = self._wrapped([err])
+        with pytest.raises(type(err)):
+            body(1)
+        assert calls == [1]
