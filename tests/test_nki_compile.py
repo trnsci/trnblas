@@ -491,8 +491,8 @@ def test_ozaki_gemm_k_a20_trace(dp, monkeypatch):
     23,760 matmuls either way; evicted groups 396 / 394, and with TM 2 and one
     N sub-tile 2 TwoSums per group plus 2 x 8 merging the passes' second
     accumulators; slice DMAs per queue (a's on Sync, b's on Scalar) 756 / 694,
-    72 / 40 slice reads of all K."""
-    import time
+    72 / 40 slice reads of all K. Tracing it takes ~10 s under either
+    schedule (CI, NKI 0.8: 10.5 / 10.3 s to MLIR)."""
     from collections import Counter
 
     from trnblas import ozaki
@@ -524,7 +524,6 @@ def test_ozaki_gemm_k_a20_trace(dp, monkeypatch):
     monkeypatch.setattr(dispatch.nisa, "nc_matmul", mm)
     monkeypatch.setattr(dispatch, "_oz_two_sum", two_sum)
     kernel = dispatch._ozaki_gemm_kernel if dp == 2 else dispatch._ozaki_gemm_dp1_kernel
-    t0 = time.perf_counter()
     result = source_to_mlir(
         kernel,
         _bf16(8, 42240, 512),
@@ -533,15 +532,7 @@ def test_ozaki_gemm_k_a20_trace(dp, monkeypatch):
         lnc=2,
         frontend=FrontendKind.TRACER,
     )
-    traced = time.perf_counter() - t0
     result.verify()
-    import warnings
-
-    warnings.warn(
-        f"#192 K a20 trace dp={dp}: {traced:.1f} s to MLIR, "
-        f"{time.perf_counter() - t0:.1f} s with verify",
-        stacklevel=1,
-    )
     dmas = sorted(v for key, v in counts.items() if key[0] == "dma")
     tiles = sorted(v for key, v in counts.items() if key[0] == "tiles")
     n_prog = 2

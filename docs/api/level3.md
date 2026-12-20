@@ -96,8 +96,8 @@ How it works:
    groups onto the larger one's partial sums: 2–3.5× the 0.20.0 error on
    long-K data without cancellation (Gram diagonals, positive data). With
    the second pair the error is at or below 0.20.0's: 2.3e-15 against
-   3.8e-15 of |A||B| for the alkane20 K Gram (K = 42120), where host fp64
-   gives 1.8e-14.
+   3.8e-15 of |A||B| for the alkane20 K Gram (K = 42120), near the
+   double-fp32 floor 2^-48 = 3.6e-15.
 4. **Combine (device, #125).** C = RN64(hi + lo) · 2^(e_i + e_j − 12 − 7(k−1)),
    the float64 words built on the device by `_fp64_ff_bits_kernel`
    (`trnblas.fp64`, #134) from exact fp32 and bitvec ops, bitwise equal to

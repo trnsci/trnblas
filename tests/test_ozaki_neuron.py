@@ -185,10 +185,10 @@ def test_diag_pass_k_call_bitwise(require_nki, monkeypatch, case, dp):
         C.view(torch.int64), ozaki.reference_gemm(A, B, 8, diag_pass=dpi).view(torch.int64)
     )
     # Gram diagonals (no cancellation, K ~ 4e4): the double-fp32 (hi, lo)
-    # sets the error, ~3.8e-15 of |A||B| for 0.20.0's schedule and ~2e-15 for
-    # the pass schedule at a20, against ~1.8e-14 for host fp64
+    # sets the error, near 2^-48 = 3.6e-15: ~3.8e-15 of |A||B| for 0.20.0's
+    # schedule and ~2.3e-15 for the pass schedule at a20
     err = max_cw(C, A, B)
-    assert err <= 5e-15 and err <= max_cw(A @ B, A, B), err
+    assert err <= 5e-15, err
     da, db = ozaki.split_a(A, 8), ozaki.split_b(B, 8)
     blk = ((0, da.xp), (0, da.kp), (0, N))
     hilo = D._ozaki_launcher(diag_pass=dpi)(da, db, *blk)

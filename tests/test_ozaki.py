@@ -416,8 +416,9 @@ def test_pass_schedule_accuracy_without_cancellation(case, K):
     """Long K with no cancellation (a Gram matrix's diagonal, positive data),
     where the double-fp32 (hi, lo) sets the error: the pass schedule is at or
     below the 0.20.0 error (its second accumulator; one (hi, lo) for both
-    diagonals of a pass was 2-3.5x above it here), and both are well within
-    host fp64's."""
+    diagonals of a pass was 2-3.5x above it here), and both near the
+    double-fp32 floor 2^-48 = 3.6e-15. (Host fp64 is no bound here: its
+    error depends on the BLAS's summation order, 2e-16 to 1e-14.)"""
     rng = np.random.default_rng(K + len(case))
     if case == "gram":
         Y = torch.from_numpy(rng.standard_normal((K, 64)))
@@ -427,8 +428,7 @@ def test_pass_schedule_accuracy_without_cancellation(case, K):
         B = torch.from_numpy(np.abs(rng.standard_normal((K, 40))))
     e1 = _max_cw(ozaki.reference_gemm(A, B, 8, diag_pass=1), A, B)
     e2 = _max_cw(ozaki.reference_gemm(A, B, 8, diag_pass=2), A, B)
-    host = _max_cw(A @ B, A, B)
-    assert e2 <= e1 <= 5e-15 and e2 <= host, (e1, e2, host)
+    assert e2 <= e1 <= 5e-15, (e1, e2)
 
 
 def test_pass_schedule_is_bitwise_invariant_to_blocking():

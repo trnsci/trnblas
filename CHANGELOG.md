@@ -38,9 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     order the stream completes their groups, cost 2–3.5× the 0.20.0
     error on long-K data without cancellation. With the second pair, the
     error is at or below 0.20.0's. For the alkane20 K Gram it is 2.3e-15
-    against 3.8e-15 of |A||B|, where host fp64 gives 1.8e-14. On normal
-    data, where cancellation keeps the sums small, the error stays at the
-    host fp64 level (1.5e-16 against 1.9e-16 at 200 × 9000 × 200).
+    against 3.8e-15 of |A||B|, near the double-fp32 floor 2^-48 = 3.6e-15.
+    On normal data, where cancellation keeps the sums small, the error
+    stays at 1.5e-16 against 1.9e-16 (200 × 9000 × 200).
   - **Loads**, per LNC=2 program of the alkane20 K call, counted from the
     kernel:
     - slice DMAs go from 756 to 694 per queue (A on Sync, B on Scalar);
