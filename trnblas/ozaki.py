@@ -12,18 +12,22 @@ as long as no partial sum exceeds 2^24. This module holds the host half of
   below 2^-(6 + 7 (slices - 1)) of the row / column maximum. On the device
   route the same digits come from the device split (#123);
   `split_from_bits` is its arithmetic on the host.
-- `diag_groups`: the static accumulation schedule the kernel unrolls. For each
-  diagonal d = s + t of slice pairs (s of A, t of B, d <= slices - 1), the
-  slice products share one scale, so their K tiles are concatenated and cut
-  into PSUM groups of at most 4096 terms (32 K tiles of 128). Each group sum
-  is an exact integer (4096 * 64 * 64 = 2^24).
+- `schedule` / `diag_groups`: the static accumulation schedule the kernel
+  unrolls. For each diagonal d = s + t of slice pairs (s of A, t of B,
+  d <= slices - 1), the slice products share one scale, so their K tiles are
+  concatenated and cut into PSUM groups of at most 4096 terms (32 K tiles of
+  128). Each group sum is an exact integer (4096 * 64 * 64 = 2^24). With K of
+  32 tiles or more, the default pass schedule (#192, `fold_passes`,
+  `pass_schedule`) runs two diagonals per pass, each into its own (hi, lo);
+  TRNBLAS_OZAKI_DIAG_PASS=1 keeps the 0.20.0 schedule (`resolve_diag_pass`).
 - `combine`: the kernel's fp32 (hi, lo) pair times the row / column scales,
   in fp64.
 - `reference_from_digits`: the kernel's arithmetic on the host, bit for bit:
   exact group sums, each scaled by 2^(7 (slices - 1 - d)) and folded into an
-  fp32 TwoSum (hi, lo) pair, diagonals smallest first. Every output element
-  sees the same operation sequence whatever the tiling, so the device result
-  does not depend on the LNC split and should equal this reference exactly.
+  fp32 TwoSum (hi, lo) pair in the schedule's order (`fold_passes`). Every
+  output element sees the same operation sequence whatever the tiling, so
+  the device result does not depend on the LNC split and should equal this
+  reference exactly.
 
 Accuracy is set by `slices` (k): about 1e-12 of |A||B| at k = 6, 1e-14 at
 k = 7 and 2e-16 to 3e-16 (fp64-BLAS level) at k = 8 on well-scaled data
@@ -35,6 +39,8 @@ to reach host fp64 accuracy. Beyond k ~ 10 the double-fp32 output (about
 """
 
 from __future__ import annotations
+
+import os
 
 import numpy as np
 import torch
@@ -334,16 +340,49 @@ def kmajor(d: torch.Tensor, is_kmajor: bool) -> torch.Tensor:
     return d.contiguous() if is_kmajor else d.transpose(1, 2).contiguous()
 
 
-def diag_groups(kt: int, d: int) -> list:
-    """PSUM groups of diagonal d for kt K tiles per slice, in kernel order.
+# The accumulation schedule (#192). Bits depend only on which terms each
+# exact PSUM group holds and on the order the groups fold into (hi, lo); both
+# are functions of (slices, kt) and this setting alone, never of the tiling,
+# the slice loads or the LNC split, and the kernel route and the host
+# reference read the same setting (TRNBLAS_OZAKI_DIAG_PASS, read at each
+# call):
+# - 2 (default): the pass schedule. At kt >= GROUP_TILES two diagonals run
+#   per pass, each group holding the same K tiles of every pair of its
+#   diagonal, so one streamed K chunk of A_0..A_d and B_0..B_d serves both
+#   diagonals (40 slice reads instead of 72 at slices=8). The pass's second
+#   diagonal folds into its own (hi, lo), merged at the end of the pass
+#   (`fold_passes`): folding the two diagonals' groups into one pair
+#   interleaved, as one stream completes them, puts the smaller diagonal's
+#   many groups onto the larger one's partial sums and costs 2-3.5x the
+#   0.20.0 error at the DF-SCF K calls (no cancellation: Gram diagonals,
+#   positive data); with the merge the error is at or below 0.20.0's. At
+#   kt < GROUP_TILES it is the 0.20.0 schedule.
+# - 1: the 0.20.0 schedule at every kt (each pair cut on its own at
+#   kt >= GROUP_TILES), bit for bit.
+DIAG_PASS_ENV = "TRNBLAS_OZAKI_DIAG_PASS"
+DIAG_PASSES = (1, 2)
+DEFAULT_DIAG_PASS = 2
 
-    The pairs of diagonal d are (s, d - s), s = 0..d. A group is a list of
-    runs (s, t, kt0, n): K tiles kt0 .. kt0 + n - 1 of pair (s, t), at most
-    GROUP_TILES tiles in all. With kt >= GROUP_TILES each pair is cut on its
-    own into full groups plus a remainder; with kt < GROUP_TILES (K < 4096) a
-    group holds GROUP_TILES // kt whole pairs of the same diagonal, laid end to
-    end along K. (This uniform cut lets the kernel run groups as loops.)
-    """
+
+def resolve_diag_pass(diag_pass=None) -> int:
+    """The schedule setting: `diag_pass` (1 or 2), or with None
+    TRNBLAS_OZAKI_DIAG_PASS (unset or empty: DEFAULT_DIAG_PASS)."""
+    v = diag_pass
+    if v is None:
+        v = os.environ.get(DIAG_PASS_ENV, "").strip() or DEFAULT_DIAG_PASS
+    if isinstance(v, str) and v.strip().isdigit():
+        v = int(v.strip())
+    if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) not in DIAG_PASSES:
+        raise ValueError(f"{DIAG_PASS_ENV} / diag_pass must be one of {DIAG_PASSES}, got {v!r}")
+    return int(v)
+
+
+def _scale(slices: int, d: int) -> float:
+    return float(2 ** (SLICE_BITS * (slices - 1 - d)))
+
+
+def _pair_groups(kt: int, d: int) -> list:
+    """The 0.20.0 groups of diagonal d (see `diag_groups`)."""
     if kt >= GROUP_TILES:
         return [
             [(s, d - s, k0, min(GROUP_TILES, kt - k0))]
@@ -355,19 +394,121 @@ def diag_groups(kt: int, d: int) -> list:
     return [[(s, t, 0, kt) for s, t in pairs[i : i + per]] for i in range(0, d + 1, per)]
 
 
-def schedule(slices: int, kt: int) -> list:
-    """[(d, scale, groups)] in accumulation order: diagonals smallest first
-    (d = slices - 1 down to 0), each group's integer sum times
-    scale = 2^(7 (slices - 1 - d))."""
-    return [
-        (d, float(2 ** (SLICE_BITS * (slices - 1 - d))), diag_groups(kt, d))
-        for d in range(slices - 1, -1, -1)
-    ]
+def pass_tiles(d: int) -> int:
+    """K tiles per group of diagonal d in the pass schedule: the most whole
+    K tiles of all d + 1 pairs that one exact group holds, 32 // (d + 1)."""
+    return GROUP_TILES // (d + 1)
 
 
-def n_groups(slices: int, kt: int) -> int:
+def _pass_groups(kt: int, d: int) -> list:
+    """Groups of diagonal d in the pass schedule, in K order: K tiles
+    k0 .. k0 + pass_tiles(d) - 1 (the last group shorter) of every pair."""
+    w = pass_tiles(d)
+    return [[(s, d - s, k0, min(w, kt - k0)) for s in range(d + 1)] for k0 in range(0, kt, w)]
+
+
+def diag_groups(kt: int, d: int, diag_pass=None) -> list:
+    """PSUM groups of diagonal d for kt K tiles per slice, in K order.
+
+    The pairs of diagonal d are (s, d - s), s = 0..d. A group is a list of
+    runs (s, t, kt0, n): K tiles kt0 .. kt0 + n - 1 of pair (s, t), at most
+    GROUP_TILES tiles in all. With kt < GROUP_TILES (K < 4096) a group holds
+    GROUP_TILES // kt whole pairs of the same diagonal, laid end to end along
+    K. With kt >= GROUP_TILES:
+    - the pass schedule (`diag_pass` 2, the default; see `resolve_diag_pass`)
+      cuts K into groups of pass_tiles(d) K tiles of all d + 1 pairs, so
+      (d + 1) pass_tiles(d) <= GROUP_TILES;
+    - the 0.20.0 schedule (`diag_pass` 1) cuts each pair on its own into full
+      groups plus a remainder, pairs in order.
+    The groups of a diagonal fold in this order (`schedule`, `fold_passes`).
+    """
+    if kt >= GROUP_TILES and resolve_diag_pass(diag_pass) == 2:
+        return _pass_groups(kt, d)
+    return _pair_groups(kt, d)
+
+
+def diag_passes(slices: int) -> list:
+    """The diagonals the pass schedule runs together, in accumulation order:
+    (k-1, k-2), (k-3, k-4), ..., and for odd k the last pass (0,) alone (its
+    one pair reads A_0 and B_0 only). At k = 8: 16 + 12 + 8 + 4 = 40 slice
+    reads per output tile, against 2 * 36 = 72 with one pass per pair."""
+    k = int(slices)
+    return [(d, d - 1) if d else (0,) for d in range(k - 1, -1, -2)]
+
+
+def fold_passes(slices: int, kt: int, diag_pass=None) -> list:
+    """How the diagonals of `schedule` fold into (hi, lo): a list of passes,
+    each a tuple of one or two diagonals, in accumulation order.
+
+    For each pass (d,) or (d, d2), the groups of diagonal d fold, in K order,
+    into the running (hi, lo) by fp32 TwoSum. A second diagonal d2 folds its
+    groups, in K order, into a pair (hi2, lo2) of its own, started from (0, 0)
+    with the pass, and at the end of the pass (hi, lo) takes hi2 and then lo2,
+    two more TwoSums. So the bits are fixed by the groups and these passes,
+    functions of (slices, kt) and the setting only; within a pass the two
+    diagonals may be evicted in any interleaving (`pass_schedule` is the
+    kernel's).
+
+    - The 0.20.0 schedule (`diag_pass` 1, and kt < GROUP_TILES): one pass per
+      diagonal, d = slices - 1 down to 0, so one (hi, lo) chain.
+    - The pass schedule (`diag_pass` 2, the default) at kt >= GROUP_TILES:
+      `diag_passes`, (k-1, k-2), (k-3, k-4), ..., and (0,) for odd k.
+    """
+    k = int(slices)
+    if kt >= GROUP_TILES and resolve_diag_pass(diag_pass) == 2:
+        return diag_passes(k)
+    return [(d,) for d in range(k - 1, -1, -1)]
+
+
+def pass_schedule(slices: int, kt: int) -> list:
+    """The kernel's walk of the pass schedule at kt >= GROUP_TILES (#192):
+    [(diags, order)], passes as in `diag_passes`, and `order` the pass's
+    groups as (d, scale, group) in the order one stream over K, feeding
+    both diagonals, completes them: by the K tile they end at and, for
+    groups ending at the same tile, the larger diagonal (the smaller scale)
+    first. The kernel evicts each group as soon as its last K tile is in
+    (`dispatch._oz_pass`), diagonal d into its own (hi, lo) of the pass
+    (`fold_passes`), so each diagonal's groups still fold in K order and the
+    interleaving does not change the bits. A function of (slices, kt) only.
+    """
+    k = int(slices)
+    if kt < GROUP_TILES:
+        raise ValueError(f"the pass schedule needs kt >= {GROUP_TILES}, got {kt}")
+    out = []
+    for diags in diag_passes(k):
+        keyed = []
+        for pos, d in enumerate(diags):
+            for g in _pass_groups(kt, d):
+                end = max(k0 + n for _, _, k0, n in g)
+                keyed.append(((end, pos), (d, _scale(k, d), g)))
+        keyed.sort(key=lambda x: x[0])
+        out.append((diags, [x for _, x in keyed]))
+    return out
+
+
+def schedule(slices: int, kt: int, diag_pass=None) -> list:
+    """[(d, scale, groups)], one entry per diagonal, d = slices - 1 down to 0
+    (smallest first): the diagonal's PSUM groups (`diag_groups` under
+    `diag_pass`) in the order they fold, each group's integer sum times
+    scale = 2^(7 (slices - 1 - d)). Which (hi, lo) they fold into is
+    `fold_passes`: with the 0.20.0 schedule (`diag_pass` 1, or kt <
+    GROUP_TILES) all into one, entry by entry, as 0.20.0 did.
+    """
+    k = int(slices)
+    dp = resolve_diag_pass(diag_pass)
+    return [(d, _scale(k, d), diag_groups(kt, d, dp)) for d in range(k - 1, -1, -1)]
+
+
+def n_groups(slices: int, kt: int, diag_pass=None) -> int:
     """PSUM groups (TwoSum evictions) per output tile."""
-    return sum(len(g) for _, _, g in schedule(slices, kt))
+    return sum(len(g) for _, _, g in schedule(slices, kt, diag_pass))
+
+
+def n_merges(slices: int, kt: int, diag_pass=None) -> int:
+    """TwoSums per output tile that fold a pass's second (hi, lo) into the
+    first (`fold_passes`): 2 per two-diagonal pass, 0 for the 0.20.0
+    schedule."""
+    return 2 * sum(len(p) - 1 for p in fold_passes(slices, kt, diag_pass))
 
 
 def exponent_offset(slices: int) -> int:
@@ -386,32 +527,45 @@ def _two_sum32(hi: np.ndarray, lo: np.ndarray, p: np.ndarray):
     return s, lo + e
 
 
-def reference_from_digits(at: torch.Tensor, b: torch.Tensor) -> np.ndarray:
+def reference_from_digits(at: torch.Tensor, b: torch.Tensor, diag_pass=None) -> np.ndarray:
     """The kernel's result on the host: float32 array (2, Mp, N) of (hi, lo).
 
     `at` (k, Kp, Mp) and `b` (k, Kp, N) are the bf16 digits (`split`). Group
     sums are exact integers (computed in fp64), scaled by a power of two and
     rounded to fp32 exactly, then folded with fp32 TwoSum in the kernel's
-    order, so this matches the device bit for bit when VectorE fp32 add /
-    subtract round to nearest.
+    order (`schedule` and `fold_passes` under `diag_pass`, None:
+    TRNBLAS_OZAKI_DIAG_PASS), so this matches the device bit for bit when
+    VectorE fp32 add / subtract round to nearest.
     """
     k, Kp, _ = at.shape
     if Kp % TILE_K:
         raise ValueError(f"Kp must be a multiple of {TILE_K}")
+    dp = resolve_diag_pass(diag_pass)
+    kt = Kp // TILE_K
     A = at.to(torch.float64).numpy()
     B = b.to(torch.float64).numpy()
-    hi = lo = None
-    for _d, scale, groups in schedule(k, Kp // TILE_K):
-        for grp in groups:
+    groups = {d: (scale, gs) for d, scale, gs in schedule(k, kt, dp)}
+
+    def fold(hi, lo, d):
+        scale, gs = groups[d]
+        for grp in gs:
             G = None
             for s, t, k0, n in grp:
                 r0, r1 = k0 * TILE_K, (k0 + n) * TILE_K
                 P = A[s, r0:r1].T @ B[t, r0:r1]
                 G = P if G is None else G + P  # integers < 2^24: exact
             p = (G * scale).astype(np.float32)  # exact: integer times 2^m
-            if hi is None:  # the kernel starts from (0, 0) and TwoSums every group
-                hi, lo = np.zeros_like(p), np.zeros_like(p)
             hi, lo = _two_sum32(hi, lo, p)
+        return hi, lo
+
+    shape = (at.shape[2], b.shape[2])
+    hi, lo = np.zeros(shape, np.float32), np.zeros(shape, np.float32)  # as the kernel
+    for diags in fold_passes(k, kt, dp):
+        hi, lo = fold(hi, lo, diags[0])
+        if len(diags) > 1:
+            h2, l2 = fold(np.zeros(shape, np.float32), np.zeros(shape, np.float32), diags[1])
+            hi, lo = _two_sum32(hi, lo, h2)
+            hi, lo = _two_sum32(hi, lo, l2)
     return np.stack([hi, lo])
 
 
@@ -648,9 +802,9 @@ def host_blocks(da: Digits, db: Digits, m, kk, n):
     return a, b
 
 
-def reference_launch(da: Digits, db: Digits, m, kk, n) -> torch.Tensor:
+def reference_launch(da: Digits, db: Digits, m, kk, n, diag_pass=None) -> torch.Tensor:
     """`run`'s launch with the host reference of the kernel arithmetic."""
-    return torch.from_numpy(reference_from_digits(*host_blocks(da, db, m, kk, n)))
+    return torch.from_numpy(reference_from_digits(*host_blocks(da, db, m, kk, n), diag_pass))
 
 
 def reference_gemm(
@@ -660,11 +814,18 @@ def reference_gemm(
     limit: int = BLOCK_BYTES,
     max_m: int = LAUNCH_M,
     max_n: int = LAUNCH_N,
+    diag_pass=None,
 ) -> torch.Tensor:
     """Host reference of `trnblas.gemm_fp64`: the same split, blocking and
     arithmetic as the device (`reference_from_digits`), in fp64 (M, N). For
     tests and for checking the device bit for bit; it costs about
-    k (k + 1) / 2 host fp64 GEMMs."""
+    k (k + 1) / 2 host fp64 GEMMs. `diag_pass` is the schedule
+    (`resolve_diag_pass`; None: TRNBLAS_OZAKI_DIAG_PASS, read once here)."""
     A = A.detach().to("cpu", torch.float64)
     B = B.detach().to("cpu", torch.float64)
-    return run(A, B, slices, reference_launch, limit, max_m=max_m, max_n=max_n)
+    dp = resolve_diag_pass(diag_pass)
+
+    def launch(da, db, m, kk, n):
+        return reference_launch(da, db, m, kk, n, dp)
+
+    return run(A, B, slices, launch, limit, max_m=max_m, max_n=max_n)

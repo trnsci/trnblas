@@ -102,7 +102,11 @@ since it's reused across all auxiliary basis indices P.
   `_ozaki_split*_kernel`, bitvec ops + exact fp32 only; CPU twin
   `ozaki.split_from_bits`), ~0.55 ns per element, against ~11 ns for the host
   split on one host core; the kernel runs at ~87-96 TFLOP/s of bf16 slice
-  products on squares.
+  products on squares. From 32 K tiles the schedule runs two diagonals per
+  pass over K, each into its own (hi, lo) (#192, `ozaki.fold_passes`);
+  `TRNBLAS_OZAKI_DIAG_PASS=1` (the `_dp1` kernels) is the 0.20.0 schedule.
+  Bits are a function of (slices, K tiles) and that setting only: change
+  the groups or the fold and the host reference must change with them.
 
 - **fp64-class vector ops (`trnblas.fp64`, trnsci/trnsci#169).** Float-float
   (double-word fp32, ~48 bits, fp32 exponent range) reductions with a fixed,

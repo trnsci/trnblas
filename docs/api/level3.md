@@ -68,13 +68,36 @@ How it works:
    descriptor generation. When one output tile's slices fit in SBUF, each
    slice is loaded once and serves every pair (#182). The matmuls and their
    order do not change, so neither do the bits.
+   From K = 4096 (32 K tiles) the kernel runs two diagonals per pass over K
+   (#192): (k−1, k−2), (k−3, k−4), …, and (0) alone for odd k. Each group of
+   diagonal d holds the same 32 // (d + 1) K tiles of all d + 1 of its
+   pairs, so one streamed chunk of A_0..A_d and B_0..B_d serves every pair of
+   both diagonals: 40 slice reads per output tile at k = 8 instead of 72,
+   and 394 groups instead of 396 at K ≈ 42000. With nothing kept in SBUF a
+   pass chunk may use the keep budget too (8 K tiles at d = 7 for a 256 ×
+   490 tile). `TRNBLAS_OZAKI_DIAG_PASS` selects the schedule, read at each
+   call by the kernel route and the host reference alike:
+   - `2` (default): the pass schedule above;
+   - `1`: the 0.20.0 schedule (each pair cut on its own into 32-tile groups),
+     bit for bit, through the `_dp1` kernels.
+
+   Below 32 K tiles both settings are the 0.20.0 schedule.
    `TRNBLAS_OZAKI_GEMM_LOADS` selects the loads:
    - `hwdge` (default): the loads above;
    - `auto`: the same loads, with the descriptor generation left to the compiler;
    - `tile`: the 0.19.1 loads, two per slice pair and K tile.
 3. **Eviction (device).** Each group is scaled by 2^(7(k−1−d)) on its way out
    of PSUM and folded into an SBUF fp32 TwoSum (hi, lo) pair on VectorE,
-   diagonals smallest first.
+   diagonals smallest first and each diagonal's groups in K order. In the
+   pass schedule, a pass's second diagonal folds into a (hi, lo) pair of its
+   own, which then folds into the first, hi then lo
+   (`trnblas.ozaki.fold_passes`). A single pair for both diagonals, evicted
+   as the pass completes their groups, put the smaller diagonal's many
+   groups onto the larger one's partial sums: 2–3.5× the 0.20.0 error on
+   long-K data without cancellation (Gram diagonals, positive data). With
+   the second pair the error is at or below 0.20.0's: 2.3e-15 against
+   3.8e-15 of |A||B| for the alkane20 K Gram (K = 42120), where host fp64
+   gives 1.8e-14.
 4. **Combine (device, #125).** C = RN64(hi + lo) · 2^(e_i + e_j − 12 − 7(k−1)),
    the float64 words built on the device by `_fp64_ff_bits_kernel`
    (`trnblas.fp64`, #134) from exact fp32 and bitvec ops, bitwise equal to

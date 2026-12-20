@@ -112,21 +112,34 @@ def test_slices_validated(bad):
 # ── schedule and plan ────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("kt", [1, 7, 8, 31, 32, 33, 66, 100])
-@pytest.mark.parametrize("d", [0, 1, 4, 7])
-def test_diag_groups_cover_each_tile_once(kt, d):
-    groups = ozaki.diag_groups(kt, d)
+@pytest.mark.parametrize("dp", [1, 2])
+@pytest.mark.parametrize("kt", [1, 7, 8, 31, 32, 33, 66, 100, 330])
+@pytest.mark.parametrize("d", [0, 1, 4, 5, 6, 7, 11])
+def test_diag_groups_cover_each_tile_once(kt, d, dp):
+    """Every (pair, K tile) of diagonal d is in exactly one group, and every
+    group holds at most GROUP_TILES K tiles (exact in fp32), in both
+    schedules (#192)."""
+    groups = ozaki.diag_groups(kt, d, dp)
     flat = [(s, t, k0 + i) for g in groups for s, t, k0, n in g for i in range(n)]
-    assert flat == [(s, d - s, j) for s in range(d + 1) for j in range(kt)]
+    assert sorted(flat) == [(s, d - s, j) for s in range(d + 1) for j in range(kt)]
     assert all(0 < sum(n for *_, n in g) <= ozaki.GROUP_TILES for g in groups)
-    if kt >= ozaki.GROUP_TILES:  # one pair per group, full groups then the remainder
-        assert all(len(g) == 1 for g in groups)
-        assert len(groups) == (d + 1) * -(-kt // ozaki.GROUP_TILES)
-    else:  # whole pairs, as many as fit
+    if kt < ozaki.GROUP_TILES:  # whole pairs, as many as fit; both schedules
+        assert flat == [(s, d - s, j) for s in range(d + 1) for j in range(kt)]
         per = ozaki.GROUP_TILES // kt
         assert all(len(g) == per for g in groups[:-1]) and all(
             n == kt for g in groups for *_, n in g
         )
+        assert groups == ozaki.diag_groups(kt, d, 3 - dp)
+    elif dp == 1:  # one pair per group, full groups then the remainder
+        assert flat == [(s, d - s, j) for s in range(d + 1) for j in range(kt)]
+        assert all(len(g) == 1 for g in groups)
+        assert len(groups) == (d + 1) * -(-kt // ozaki.GROUP_TILES)
+    else:  # the pass schedule: pass_tiles(d) K tiles of every pair, in K order
+        w = ozaki.pass_tiles(d)
+        assert w == ozaki.GROUP_TILES // (d + 1) and (d + 1) * w <= ozaki.GROUP_TILES
+        assert len(groups) == -(-kt // w)
+        for i, g in enumerate(groups):
+            assert g == [(s, d - s, i * w, min(w, kt - i * w)) for s in range(d + 1)]
 
 
 def test_group_bound_is_exact_in_fp32():
@@ -140,6 +153,290 @@ def test_schedule_order_and_scales():
     assert [dd for dd, _, _ in sch] == [3, 2, 1, 0]  # smallest first
     assert [sc for _, sc, _ in sch] == [1.0, 128.0, 16384.0, 2097152.0]
     assert ozaki.n_products(8) == 36 and ozaki.exponent_offset(8) == -61
+
+
+# ── the accumulation schedule (#192) ─────────────────────────────────────────
+
+
+def _schedule_0_20_0(slices, kt):
+    """`ozaki.schedule` as trnblas 0.20.0 shipped it (frozen copy)."""
+
+    def diag_groups(kt, d):
+        if kt >= 32:
+            return [
+                [(s, d - s, k0, min(32, kt - k0))] for s in range(d + 1) for k0 in range(0, kt, 32)
+            ]
+        per = 32 // kt
+        pairs = [(s, d - s) for s in range(d + 1)]
+        return [[(s, t, 0, kt) for s, t in pairs[i : i + per]] for i in range(0, d + 1, per)]
+
+    return [
+        (d, float(2 ** (7 * (slices - 1 - d))), diag_groups(kt, d))
+        for d in range(slices - 1, -1, -1)
+    ]
+
+
+@pytest.mark.parametrize("k", range(1, 13))
+def test_schedule_switch_1_is_the_0_20_0_schedule(k):
+    """TRNBLAS_OZAKI_DIAG_PASS=1 is the 0.20.0 schedule at every kt, and the
+    pass schedule is too below 32 K tiles."""
+    for kt in [*range(1, 70), 100, 167, 330]:
+        old = _schedule_0_20_0(k, kt)
+        assert ozaki.schedule(k, kt, 1) == old
+        if kt < ozaki.GROUP_TILES:
+            assert ozaki.schedule(k, kt, 2) == old
+        else:
+            assert ozaki.schedule(k, kt, 2) != old or k == 1
+
+
+def _digits(seed, k, kt, x):
+    rng = np.random.default_rng(seed)
+    d = rng.integers(-64, 65, (k, kt * 128, x)).astype(np.float32)
+    return torch.from_numpy(d).to(torch.bfloat16)
+
+
+# sha256 of `reference_from_digits` (hi, lo) bytes as computed by trnblas
+# 0.20.0, for digits from `_digits(seed, ...)` / `_digits(seed + 100, ...)`.
+_GOLDEN_0_20_0 = {
+    (1, 8, 3, 130, 70): "c424f8fdd9930cc8ea8acd38fac62ca18caefb3197235727adf58b39bdf1dde5",
+    (2, 8, 33, 128, 64): "14b75a7cf4f7b6b8a19c475de0dddef72215089a689ff7275cc92b35b22f7c1a",
+    (3, 3, 70, 128, 20): "43e1ff8628ea0533d10e66777290df6c9b4b99739fde5e013ca68d48c904d40d",
+    (4, 7, 64, 128, 40): "8a302e02b5f35f722faaafc9e9318f9ea595514d088d996bd0a96705188d6d6b",
+    (5, 8, 100, 64, 64): "d184913097145556e47482fada07b3529abdf227f94864a8df6219b215f6b64c",
+    (6, 12, 40, 128, 16): "a7cfd17252cf9c712f0bc6bf66ce2b8a87f541e139297dc047dcceddff919567",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_GOLDEN_0_20_0), ids=lambda c: "x".join(map(str, c)))
+def test_reference_switch_1_matches_0_20_0_bits(case, monkeypatch):
+    """The host reference under TRNBLAS_OZAKI_DIAG_PASS=1 is 0.20.0's, bit for
+    bit; under the default pass schedule it differs exactly at kt >= 32."""
+    import hashlib
+
+    seed, k, kt, m, n = case
+    at, b = _digits(seed, k, kt, m), _digits(seed + 100, k, kt, n)
+
+    def digest(**kw):
+        return hashlib.sha256(ozaki.reference_from_digits(at, b, **kw).tobytes()).hexdigest()
+
+    monkeypatch.setenv(ozaki.DIAG_PASS_ENV, "1")
+    assert digest() == _GOLDEN_0_20_0[case] == digest(diag_pass=1)
+    monkeypatch.delenv(ozaki.DIAG_PASS_ENV)
+    assert (digest() == _GOLDEN_0_20_0[case]) == (kt < ozaki.GROUP_TILES)
+    assert digest() == digest(diag_pass=2)
+
+
+def test_pass_schedule_group_counts():
+    """394 groups (TwoSum evictions per output tile) at the DF-SCF K call of
+    alkane20 (8 slices, 330 K tiles), against 396 in 0.20.0; 201 against 216
+    at alkane40 (167 K tiles); and the count sum_d ceil(kt / (32 // (d+1)))."""
+    assert ozaki.n_groups(8, 330, 2) == 394 and ozaki.n_groups(8, 330, 1) == 396
+    assert ozaki.n_groups(8, 167, 2) == 201 and ozaki.n_groups(8, 167, 1) == 216
+    for k in range(1, 13):
+        for kt in (32, 33, 64, 100, 330):
+            want = sum(-(-kt // (32 // (d + 1))) for d in range(k))
+            assert ozaki.n_groups(k, kt) == ozaki.n_groups(k, kt, 2) == want
+
+
+def test_diag_passes_pair_the_diagonals():
+    assert ozaki.diag_passes(8) == [(7, 6), (5, 4), (3, 2), (1, 0)]
+    assert ozaki.diag_passes(7) == [(6, 5), (4, 3), (2, 1), (0,)]  # odd: (0,) alone
+    assert ozaki.diag_passes(1) == [(0,)] and ozaki.diag_passes(2) == [(1, 0)]
+    for k in range(1, 13):
+        assert sorted(d for p in ozaki.diag_passes(k) for d in p) == list(range(k))
+    # slice reads per output tile: A_0..A_D and B_0..B_D per pass
+    assert sum(2 * (p[0] + 1) for p in ozaki.diag_passes(8)) == 40 == 72 - 32
+
+
+def test_fold_passes():
+    """The (hi, lo) accumulators (#192): one chain of single diagonals for the
+    0.20.0 schedule and below 32 K tiles, `diag_passes` for the pass
+    schedule; 2 merge TwoSums per two-diagonal pass."""
+    for k in range(1, 13):
+        single = [(d,) for d in range(k - 1, -1, -1)]
+        for kt in (1, 7, 31, 32, 330):
+            assert ozaki.fold_passes(k, kt, 1) == single
+            want = ozaki.diag_passes(k) if kt >= ozaki.GROUP_TILES else single
+            assert ozaki.fold_passes(k, kt, 2) == ozaki.fold_passes(k, kt) == want
+            assert ozaki.n_merges(k, kt, 1) == 0
+            assert ozaki.n_merges(k, kt, 2) == (2 * (k // 2) if kt >= ozaki.GROUP_TILES else 0)
+    assert ozaki.n_merges(8, 330) == 8 and ozaki.n_merges(7, 330) == 6
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 7, 8, 12])
+@pytest.mark.parametrize("kt", [32, 33, 40, 64, 167, 330])
+def test_pass_schedule_fold_order(k, kt):
+    """The pass schedule (#192): `schedule` lists each diagonal's groups in K
+    order (`diag_groups`); `pass_schedule`, the kernel's walk, interleaves
+    the two diagonals of each `diag_passes` pass by the K tile their groups
+    end at, the larger diagonal first on a tie, without reordering either
+    diagonal's groups; every (pair, K tile) is covered once overall."""
+    sch = ozaki.schedule(k, kt, 2)
+    assert [d for d, _, _ in sch] == list(range(k - 1, -1, -1))
+    groups = {d: gs for d, _, gs in sch}
+    passes = ozaki.pass_schedule(k, kt)
+    assert [p for p, _ in passes] == ozaki.diag_passes(k) == ozaki.fold_passes(k, kt, 2)
+    seq = []
+    for diags, order in passes:
+        keys = []
+        for d, scale, g in order:
+            assert d in diags and scale == 2.0 ** (7 * (k - 1 - d))
+            k0, n = g[0][2], g[0][3]
+            assert g == [(s, d - s, k0, n) for s in range(d + 1)]
+            assert (d + 1) * n <= ozaki.GROUP_TILES
+            keys.append((k0 + n, diags.index(d)))
+        assert keys == sorted(keys) and len(set(keys)) == len(keys)
+        for d in diags:  # each diagonal's groups in K order, as `schedule`
+            assert [g for dd, _, g in order if dd == d] == groups[d] == ozaki.diag_groups(kt, d)
+        seq += order
+    cover = sorted((s, t, k0 + i) for _, _, g in seq for s, t, k0, n in g for i in range(n))
+    assert cover == sorted((s, d - s, j) for d in range(k) for s in range(d + 1) for j in range(kt))
+
+
+def _walk(at, b, reverse=False):
+    """The kernel's pass walk on the host, as `dispatch._oz_passes`: groups in
+    `pass_schedule` order (with `reverse`, all of a pass's second diagonal
+    before its first), each diagonal into its own (hi, lo) of the pass, the
+    second merged into the first at the end of the pass."""
+    k, Kp, _ = at.shape
+    A, B = at.to(torch.float64).numpy(), b.to(torch.float64).numpy()
+    z = np.zeros((at.shape[2], b.shape[2]), np.float32)
+    hi, lo = z, z
+    for diags, order in ozaki.pass_schedule(k, Kp // ozaki.TILE_K):
+        acc = [(hi, lo)] + [(z, z)] * (len(diags) - 1)
+        if reverse:
+            order = sorted(order, key=lambda o: (-diags.index(o[0]), o[2][0][2]))
+        for d, scale, g in order:
+            G = sum(A[s, k0 * 128 : (k0 + n) * 128].T @ B[t, k0 * 128 : (k0 + n) * 128]
+                    for s, t, k0, n in g)  # fmt: skip
+            i = diags.index(d)
+            acc[i] = ozaki._two_sum32(*acc[i], (G * scale).astype(np.float32))
+        hi, lo = acc[0]
+        if len(acc) > 1:
+            h2, l2 = acc[1]
+            hi, lo = ozaki._two_sum32(hi, lo, h2)
+            hi, lo = ozaki._two_sum32(hi, lo, l2)
+    return np.stack([hi, lo])
+
+
+@pytest.mark.parametrize("k,kt", [(8, 33), (7, 40), (3, 64), (2, 32), (1, 35), (12, 34)])
+def test_pass_walk_matches_the_reference(k, kt):
+    """The kernel's interleaved walk with one (hi, lo) per diagonal of a pass
+    gives the reference's bits, and so does any other interleaving: the bits
+    are fixed by the groups and `fold_passes` alone."""
+    at, b = _digits(40 + k, k, kt, 128), _digits(140 + k, k, kt, 24)
+    ref = ozaki.reference_from_digits(at, b, 2)
+    for reverse in (False, True):
+        assert np.array_equal(_walk(at, b, reverse).view(np.uint32), ref.view(np.uint32))
+
+
+def test_pass_schedule_fold_order_at_k_a20():
+    """The interleaving spelled out at (8, 330): (7, 6) evict together every 4
+    K tiles; (5, 4) at 5, 6, 10, 12, ...; the last groups of each pass end at
+    tile 330, the larger diagonal first."""
+    (p76, o76), (p54, o54), (p32, o32), (p10, o10) = ozaki.pass_schedule(8, 330)
+    head = [(d, g[0][2], g[0][3]) for d, _, g in o76[:4]]
+    assert head == [(7, 0, 4), (6, 0, 4), (7, 4, 4), (6, 4, 4)]
+    ends = [(g[0][2] + g[0][3], d) for d, _, g in o54[:11]]
+    assert ends == [
+        (5, 5), (6, 4), (10, 5), (12, 4), (15, 5), (18, 4),
+        (20, 5), (24, 4), (25, 5), (30, 5), (30, 4),
+    ]  # fmt: skip
+    for order, diags in ((o76, p76), (o54, p54), (o32, p32), (o10, p10)):
+        assert [d for d, _, g in order if g[0][2] + g[0][3] == 330] == list(diags)
+    assert [len(o) for o in (o76, o54, o32, o10)] == [166, 121, 75, 32]
+
+
+@pytest.mark.parametrize(
+    "value,want",
+    [(None, 2), ("", 2), ("1", 1), (" 2 ", 2), (1, 1), (2, 2), (np.int64(1), 1)],
+)
+def test_resolve_diag_pass(value, want, monkeypatch):
+    monkeypatch.delenv(ozaki.DIAG_PASS_ENV, raising=False)
+    if value is None:
+        assert ozaki.resolve_diag_pass() == want == ozaki.DEFAULT_DIAG_PASS
+        return
+    if isinstance(value, str):
+        monkeypatch.setenv(ozaki.DIAG_PASS_ENV, value)
+        assert ozaki.resolve_diag_pass() == want
+        assert ozaki.resolve_diag_pass(3 - want) == 3 - want  # an argument wins
+    else:
+        assert ozaki.resolve_diag_pass(value) == want
+
+
+@pytest.mark.parametrize("bad", ["0", "3", "two", "true", 0, 3, 2.0, True])
+def test_resolve_diag_pass_rejects(bad, monkeypatch):
+    if isinstance(bad, str):
+        monkeypatch.setenv(ozaki.DIAG_PASS_ENV, bad)
+        bad = None
+    with pytest.raises(ValueError, match=ozaki.DIAG_PASS_ENV):
+        ozaki.resolve_diag_pass(bad)
+
+
+def test_diag_pass_env_is_read_at_each_call(monkeypatch):
+    """TRNBLAS_OZAKI_DIAG_PASS is read at each call by the reference (and by
+    the kernel route, `test_native_dispatch.py`)."""
+    A, B = _inputs(70, 4200, 50, seed=11)
+    one, two = (
+        ozaki.reference_gemm(A, B, 8, diag_pass=1),
+        ozaki.reference_gemm(A, B, 8, diag_pass=2),
+    )
+    assert not torch.equal(one, two)
+    for v, want in (("1", one), ("2", two), ("1", one), ("", two)):
+        monkeypatch.setenv(ozaki.DIAG_PASS_ENV, v)
+        assert torch.equal(ozaki.reference_gemm(A, B, 8), want)
+
+
+@pytest.mark.parametrize(
+    "shape,dist",
+    [
+        ((130, 4100, 7), "normal"),
+        ((200, 9000, 31), "normal"),
+        ((64, 12000, 48), "normal"),
+        ((96, 8200, 40), "logu4"),
+    ],
+)
+@pytest.mark.parametrize("k,tol", [(6, 2e-11), (7, 2e-13), (8, 1.5e-15), (10, 1.5e-15)])
+def test_pass_schedule_accuracy_class(shape, dist, k, tol):
+    """Same fp64-class accuracy under both schedules at K >= 4096 (#192): the
+    error against an independent near-exact reference stays within the
+    bound, and within a small factor of the 0.20.0 schedule's error."""
+    A, B = _inputs(*shape, dist=dist, seed=sum(shape) + k)
+    e1 = _max_cw(ozaki.reference_gemm(A, B, k, diag_pass=1), A, B)
+    e2 = _max_cw(ozaki.reference_gemm(A, B, k, diag_pass=2), A, B)
+    if dist == "logu4":  # per-row/column scaling: wide-range data needs more slices
+        tol = {6: 1e-8, 7: 1e-10, 8: 1e-12, 10: 1e-14}[k]
+    assert e1 <= tol and e2 <= tol, (e1, e2)
+    assert e2 <= 2 * e1 + 1e-17 and e1 <= 2 * e2 + 1e-17, (e1, e2)
+
+
+@pytest.mark.parametrize("case", ["gram", "positive"])
+@pytest.mark.parametrize("K", [8200, 20000])
+def test_pass_schedule_accuracy_without_cancellation(case, K):
+    """Long K with no cancellation (a Gram matrix's diagonal, positive data),
+    where the double-fp32 (hi, lo) sets the error: the pass schedule is at or
+    below the 0.20.0 error (its second accumulator; one (hi, lo) for both
+    diagonals of a pass was 2-3.5x above it here), and both are well within
+    host fp64's."""
+    rng = np.random.default_rng(K + len(case))
+    if case == "gram":
+        Y = torch.from_numpy(rng.standard_normal((K, 64)))
+        A, B = Y.mT, Y
+    else:
+        A = torch.from_numpy(np.abs(rng.standard_normal((48, K))))
+        B = torch.from_numpy(np.abs(rng.standard_normal((K, 40))))
+    e1 = _max_cw(ozaki.reference_gemm(A, B, 8, diag_pass=1), A, B)
+    e2 = _max_cw(ozaki.reference_gemm(A, B, 8, diag_pass=2), A, B)
+    host = _max_cw(A @ B, A, B)
+    assert e2 <= e1 <= 5e-15 and e2 <= host, (e1, e2, host)
+
+
+def test_pass_schedule_is_bitwise_invariant_to_blocking():
+    """The schedule depends on (slices, kt) only: M and N launch blocks give
+    the same bits under the pass schedule at K >= 4096."""
+    A, B = _inputs(700, 4300, 600, seed=17)
+    C = ozaki.reference_gemm(A, B, 4, diag_pass=2)
+    assert torch.equal(ozaki.reference_gemm(A, B, 4, max_m=256, max_n=200, diag_pass=2), C)
 
 
 @pytest.mark.parametrize(
@@ -1195,6 +1492,44 @@ def test_probe_ozaki_wide_selftest(tmp_path, monkeypatch, capsys):
     assert "| 130x64x5000 |" in capsys.readouterr().out
 
 
+def test_probe_ozaki_diag_pass_selftest(tmp_path, monkeypatch, capsys):
+    """The #192 device probe (both schedules at the K calls) runs end to end
+    on the CPU stand-ins: each arm bitwise its schedule's reference, the
+    schedules differ, and the summary table prints."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "probe_ozaki_diag_pass.py"
+    spec = importlib.util.spec_from_file_location("probe_ozaki_diag_pass", path)
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    for name in (
+        "HAS_NKI",
+        "_USE_SIMULATOR",
+        "_dispatch_path",
+        "_NEURON_DEVICE",
+        "_OZ_DEVICE_SPLIT",
+        "_native_ops",
+        "_wrap_nki",
+        *(f"_ozaki_gemm{v}{s}_kernel" for v in ("", "_auto", "_tile") for s in ("", "_dp1")),
+    ):
+        monkeypatch.setattr(dispatch, name, getattr(dispatch, name, None), raising=False)
+    monkeypatch.setattr(fp64_kernels, "call", fp64_kernels.call)
+    monkeypatch.setattr(dispatch, "_OZ_LAUNCH_VIEWS", False)
+    out = tmp_path / "dp.jsonl"
+    argv = ["run", "130x4224x130", "--selftest", "--slices", "3", "--reps", "1", "--out", str(out)]
+    assert probe.main([*argv, "--arms", "2:hwdge,1:hwdge,2:tile"]) == 0
+    (rec,) = [__import__("json").loads(x) for x in out.read_text().splitlines()]
+    assert rec["ok"] and rec["schedules_differ"] and rec["loads_agree_dp2"]
+    assert rec["bitwise_hilo_vs_reference_dp2"] and rec["bitwise_gemm_vs_reference_dp1"]
+    assert rec["kt"] == 33 and rec["groups"] == {"1": 12, "2": 9}
+    assert rec["launch"] == [[3, 4224, 256], [3, 4224, 130]]
+    assert probe.main(["summary", str(out)]) == 0
+    table = capsys.readouterr().out
+    assert "| 130x4224x130 | 2 | 2:hwdge | 9 |" in table and "MISMATCH" not in table
+    assert probe.main(["run", "130x4224x7", "--selftest"]) == 2  # not a Gram product
+
+
 # ── slice loads of the Ozaki kernel (#182) ───────────────────────────────────
 
 
@@ -1213,3 +1548,28 @@ def test_slice_load_plan_at_the_scf_shapes():
     assert keep(8, 8, 2, 1024) == (True, False) and chunk(2048) == 8
     # the budgets themselves
     assert chunk(0) == 32 and chunk(dispatch._OZ_CHUNK_BYTES + 1) == 1
+
+
+def test_pass_load_plan_at_the_scf_shapes():
+    """The pass schedule's load plan (#192, `_oz_pass_chunk`, `_oz_pass_shared`)
+    at the K calls, per LNC=2 program: K tiles per chunk of A_0..A_D and
+    B_0..B_D for the passes D = 7, 5, 3, 1. Nothing is kept there, so a chunk
+    may use the keep budget too (_OZ_PASS_BYTES, 120 KiB per partition)."""
+    pc, shared = dispatch._oz_pass_chunk, dispatch._oz_pass_shared
+    assert dispatch._OZ_PASS_BYTES == dispatch._OZ_CHUNK_BYTES + dispatch._OZ_KEEP_BYTES
+    # K a20: TM 2, W 490: 1492 B per K tile per slice pair
+    assert [pc(D, 2, 490, False, False) for D in (7, 5, 3, 1)] == [8, 8, 16, 32]
+    assert 8 * 8 * (512 + 980) <= dispatch._OZ_PASS_BYTES < 16 * 8 * (512 + 980)
+    # K a40: TM 2, W 970 (512 + 458)
+    assert [pc(D, 2, 970, False, False) for D in (7, 5, 3, 1)] == [4, 8, 8, 16]
+    # with slices kept, the streamed share stays within _OZ_CHUNK_BYTES
+    assert pc(4, 1, 1024, True, False) == 2 and pc(4, 1, 1024, True, True) == 32
+    # one open PSUM group per diagonal: 2 TM NS banks of 8
+    assert shared(2, 1, "hwdge") and shared(2, 2, "auto") and shared(1, 2, "hwdge")
+    assert shared(4, 1, "hwdge") and not shared(4, 2, "hwdge")
+    assert not shared(1, 1, "tile")  # the 0.19.1 loads share nothing
+    # per program at K a20: 694 DMAs per queue (756 in 0.20.0), 40 slice reads (72)
+    per_queue = sum(
+        -(-330 // pc(p[0], 2, 490, False, False)) * (p[0] + 1) for p in ozaki.diag_passes(8)
+    )
+    assert per_queue == 694 and 36 * -(-330 // 16) == 756

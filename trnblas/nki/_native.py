@@ -105,6 +105,22 @@ def ozaki_gemm_tile(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return _alloc.run(_d._ozaki_gemm_tile_kernel, at, b)
 
 
+# The 0.20.0 schedule (#192, TRNBLAS_OZAKI_DIAG_PASS=1): other bits at Kp >= 4096.
+@nki_op("trnblas::ozaki_gemm_dp1", mutates_args={}, fake_fn=_fake_ozaki_gemm)
+def ozaki_gemm_dp1(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_gemm_dp1_kernel, at, b)
+
+
+@nki_op("trnblas::ozaki_gemm_auto_dp1", mutates_args={}, fake_fn=_fake_ozaki_gemm)
+def ozaki_gemm_auto_dp1(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_gemm_auto_dp1_kernel, at, b)
+
+
+@nki_op("trnblas::ozaki_gemm_tile_dp1", mutates_args={}, fake_fn=_fake_ozaki_gemm)
+def ozaki_gemm_tile_dp1(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return _alloc.run(_d._ozaki_gemm_tile_dp1_kernel, at, b)
+
+
 @nki_op(
     "trnblas::ozaki_emax",
     mutates_args={},
@@ -329,6 +345,9 @@ OPS = {
     "ozaki_gemm": ozaki_gemm,
     "ozaki_gemm_auto": ozaki_gemm_auto,
     "ozaki_gemm_tile": ozaki_gemm_tile,
+    "ozaki_gemm_dp1": ozaki_gemm_dp1,
+    "ozaki_gemm_auto_dp1": ozaki_gemm_auto_dp1,
+    "ozaki_gemm_tile_dp1": ozaki_gemm_tile_dp1,
     "ozaki_emax": ozaki_emax,
     "ozaki_split": ozaki_split,
     "ozaki_emax_col": ozaki_emax_col,
