@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `gemm_fp64` splits a Gram product's operand once (#184, #173 item 5).
+  - **The case.** In DF-SCF's K = Ym^T Ym, op(A) = Ym.mT and op(B) = Ym.
+    A's per-row split through its transposed view and B's per-column split
+    are the same split of Ym, with the same digits and exponents. The second
+    split (raw-bit upload, `ozaki_emax_col` and `ozaki_split_col` on the
+    device) was redundant: #173 estimates it at about 0.11 / 0.87 s per SCF
+    iteration at alkane20 / alkane40.
+  - **The check.** When both operands' splits read the same view (same
+    storage, offset, shape, strides and dtype) the same way, B reuses A's
+    slices. This covers op(A) = op(B)^T on one storage, in either
+    orientation, with the device split or the host split. Equal values in
+    other storage are still split twice.
+  - **The bits are unchanged**, since the reused digits are those the
+    second split makes. The CPU tests check bitwise equality with and
+    without the reuse. `TRNBLAS_OZAKI_SPLIT_ONCE=0` splits both operands.
+  - Device timings are pending the next hardware window.
+
 ## [0.19.1] - 2026-12-15
 
 ### Changed

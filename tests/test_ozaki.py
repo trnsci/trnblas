@@ -593,6 +593,95 @@ def test_device_split_oversize_operand_takes_host_split(native_reference, monkey
     assert "ozaki_split" not in native_reference.split
 
 
+# ── split once (#184) ────────────────────────────────────────────────────────
+
+
+def _gram_forms(Y):
+    """(A, B, transA, transB, split ops of one split) of the products whose
+    op(A) is op(B)^T on Y's storage: K = Y^T Y two ways (per column of Y),
+    and Z Z^T for Z = Y^T row-major (per row of Z)."""
+    Z = Y.mT.contiguous()
+    col, row = ["ozaki_emax_col", "ozaki_split_col"], ["ozaki_emax", "ozaki_split"]
+    return {
+        "transA": (Y, Y, True, False, col),
+        "view": (Y.mT, Y, False, False, col),
+        "transB": (Z, Z, False, True, row),
+    }
+
+
+@pytest.mark.parametrize("form", ["transA", "view", "transB"])
+@pytest.mark.parametrize("k", [3, 8])
+def test_split_once_is_bitwise_the_two_splits(native_reference, monkeypatch, form, k):
+    """K = Ym^T Ym (#173 item 5): B reuses A's split, one device split
+    instead of two, and the result is bitwise that of splitting both."""
+    Y, _ = _inputs(300, 140, 1, seed=31)
+    A, B, ta, tb, one = _gram_forms(Y)[form]
+    want = ozaki.reference_gemm(A.mT if ta else A, B.mT if tb else B, k)
+    got = {}
+    for once in (False, True):
+        monkeypatch.setattr(dispatch, "_OZ_SPLIT_ONCE", once)
+        native_reference.split.clear()
+        got[once] = trnblas.gemm_fp64(A, B, slices=k, transA=ta, transB=tb)
+        assert native_reference.split == (one if once else one + one)
+    assert torch.equal(got[True], got[False])
+    assert torch.equal(got[True], want)
+
+
+@pytest.mark.parametrize("form", ["transA", "transB"])
+def test_split_once_host_split(native_reference, monkeypatch, form):
+    """With the device split off, `split_b` is skipped the same way."""
+    monkeypatch.setattr(dispatch, "_OZ_DEVICE_SPLIT", False)
+    Y, _ = _inputs(260, 130, 1, seed=32)
+    A, B, ta, tb, _ = _gram_forms(Y)[form]
+    real, n = ozaki.split, []
+
+    def split(*a, **kw):
+        n.append(kw.get("per"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ozaki, "split", split)
+    got = {}
+    for once in (False, True):
+        monkeypatch.setattr(dispatch, "_OZ_SPLIT_ONCE", once)
+        n.clear()
+        got[once] = trnblas.gemm_fp64(A, B, slices=6, transA=ta, transB=tb)
+        assert len(n) == (1 if once else 2) and len(set(n)) == 1
+    assert torch.equal(got[True], got[False])
+    assert torch.equal(got[True], ozaki.reference_gemm(A.mT if ta else A, B.mT if tb else B, 6))
+
+
+def test_split_once_only_for_the_same_split(native_reference):
+    """Equal values in other storage, a different view of the same storage,
+    or the same matrix split both ways (X @ X) still split twice."""
+    Y, _ = _inputs(300, 140, 1, seed=33)
+    X, _ = _inputs(140, 140, 1, seed=34)
+    cases = [
+        (Y.mT.contiguous(), Y),  # a copy of Y^T: other storage
+        (Y[:, :100].mT, Y[:, :120]),  # same storage, other columns
+        (Y[1:].mT, Y[:-1]),  # same storage, other offset
+        (X, X),  # per row of X for A, per column for B
+    ]
+    for A, B in cases:
+        native_reference.split.clear()
+        C = trnblas.gemm_fp64(A, B, slices=4)
+        assert torch.equal(C, ozaki.reference_gemm(A, B, 4))
+        assert len(native_reference.split) == 4, native_reference.split
+
+
+def test_split_views_match_split_a_and_b():
+    """`_oz_split_views` reads the matrices `split_a` / `split_b` split, in
+    their layouts (the device route's `one` follows it)."""
+    Y, _ = _inputs(260, 130, 1, seed=35)
+    for A, B in [(Y.mT, Y), (Y, Y.mT), (Y.mT.contiguous(), Y.mT.contiguous().mT)]:
+        (Xa, pa, ka), (Xb, pb, kb) = dispatch._oz_split_views(A, B)
+        da, db = ozaki.split_a(A, 3), ozaki.split_b(B, 3)
+        assert (ka, kb) == (da.kmajor, db.kmajor)
+        for X, per, d in ((Xa, pa, da), (Xb, pb, db)):
+            dx, ex = ozaki.split(X.contiguous(), 3, per=per, pad=(ozaki.TILE_K, ozaki.TILE_K))
+            assert torch.equal(dx.view(torch.int16), d.d.view(torch.int16))
+            assert np.array_equal(ex, d.e)
+
+
 # ── device combine (#125) ────────────────────────────────────────────────────
 
 

@@ -95,6 +95,12 @@ Properties:
   does); slices that are not K-major are transposed on the device (about
   500 GB/s). The raw fp64 bits are never transposed on the device: a device
   `permute(...).contiguous()` of int32 bit patterns did not preserve them.
+- **One split for a Gram product (#184).** When op(A) = op(B)ᵀ on the same
+  storage (`gemm_fp64(Y, Y, transA=True)`, `gemm_fp64(Y.mT, Y)`, or
+  `gemm_fp64(Z, Z, transB=True)`), both operands split the same matrix the
+  same way. B then reuses A's slices and exponents: one split instead of
+  two, with the same bits. Equal values in other storage are still split
+  twice. `TRNBLAS_OZAKI_SPLIT_ONCE=0` splits both operands.
 - **Host split fallback.** The host split (`trnblas.ozaki.split`, same
   digits) runs under `TRNBLAS_OZAKI_DEVICE_SPLIT=0`, for an operand whose raw
   bits or digit stack reach 2 GiB (#112), and for an operand with a row of A
