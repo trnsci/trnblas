@@ -103,6 +103,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     it skips with that reason. Any other failure still fails.
   - CPU tests check the new shapes against the span rules (on meta tensors)
     and the retry / skip logic.
+- LNC=1 long-K fp32 bias (#154, aws-neuron/aws-neuron-sdk#1517). At LNC=1
+  the device fp32 product A·Aᵀ is biased low on the diagonal at long K:
+  −7.0e-5 at K = 1M and −1.63e-4 at K = 8.4M, against about 1e-8 at LNC=2
+  (Trn2, Neuron SDK 2.34). Plain `torch.matmul` shows it, so it is not
+  trnblas. No library code changes, and K is not chunked.
+  - **`test_syrk_long_rows`** (K = 8.4M, tolerance 1e-5) is
+    `xfail(strict=True, raises=AssertionError)` at LNC=1 only, read from
+    `NEURON_LOGICAL_NC_CONFIG` (default 2). An upstream fix shows up as an
+    XPASS.
+  - **`TestLongKDiagonalBias`**, a new device test: the mean relative
+    diagonal bias of `torch.matmul(A, A.T)` for A of (128, 1,048,576) fp32
+    against host fp64. At LNC=1 it must lie in [−1.4e-4, 1e-6), within 2x
+    the measured bias, so it fails if the bias grows. At LNC=2 |bias| must
+    be below 1e-6. A is 512 MB on the device.
+  - **Docs.** The limit is in the precision envelope
+    (`docs/architecture.md`) and under `gemm` (`docs/api/level3.md`):
+    fp32 products with K ≳ 10^5 at LNC=1 carry a relative bias of about
+    1e-4. `gemm_fp64` is unaffected: its slice partials are exact, and its
+    results are bitwise the same at LNC=1 and LNC=2.
+  - CPU tests check that only `test_syrk_long_rows` carries the xfail, and
+    only at LNC=1, and check the bias helper.
 
 ## [0.19.1] - 2026-12-15
 

@@ -13,6 +13,12 @@ Each case needs about 9-14 GB of one logical core's device memory and about
 other workloads, an allocation can still fail with NRT_RESOURCE after the
 runtime's drain (#153, #156). Each test then frees its tensors and runs once
 more, and skips with that reason if the allocation fails again.
+
+At LNC=1 (NEURON_LOGICAL_NC_CONFIG=1) the device fp32 product A @ A.T is biased
+low on the diagonal at long K, in plain `torch.matmul` too (#154,
+aws-neuron/aws-neuron-sdk#1517). `test_syrk_long_rows` is a strict xfail
+there, so an upstream fix shows up as an XPASS, and `TestLongKDiagonalBias`
+checks the size of the bias at K = 1,048,576.
 """
 
 import functools
@@ -24,6 +30,7 @@ import torch
 import trnblas
 from trnblas.nki import HAS_NKI
 from trnblas.nki import dispatch as D
+from trnblas.nki.fp64_kernels import lnc as _lnc
 
 
 def _native() -> bool:
@@ -56,6 +63,28 @@ def _rel(out, ref):
     wide = torch.complex128 if (out.is_complex() or ref.is_complex()) else torch.float64
     out, ref = out.cpu().to(wide), ref.cpu().to(wide)
     return ((out - ref).norm() / ref.norm()).item()
+
+
+def _diag_bias(C, A):
+    """Mean over i of (C_ii - R_ii) / R_ii, with R = A @ A.T in host float64
+    (#154). R_ii is the float64 sum of squares of row i."""
+    ref = A.double().square_().sum(dim=1)
+    return ((C.diagonal().cpu().double() - ref) / ref).mean().item()
+
+
+# #154: at LNC=1 the device fp32 A @ A.T is biased low on the diagonal at long
+# K (-1.63e-4 at K = 8.4M; LNC=2 is about 1e-8), in plain torch.matmul too.
+# Strict, so an upstream fix (aws-neuron/aws-neuron-sdk#1517) shows up as an
+# XPASS. Only the accuracy assert is expected to fail.
+_LNC1_LONG_K_BIAS = pytest.mark.xfail(
+    _lnc() == 1,
+    reason=(
+        "#154, aws-neuron/aws-neuron-sdk#1517: at LNC=1 the device fp32 product "
+        "A @ A.T is biased low on the diagonal at long K (1.6e-4 at K = 8.4M)"
+    ),
+    raises=AssertionError,
+    strict=True,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -153,6 +182,7 @@ class TestSpan4GiB:
         out = trnblas.batched_gemm(1.0, A.to(DEV), Bd)
         assert _rel(out, A @ B) < 1e-5
 
+    @_LNC1_LONG_K_BIAS
     @_headroom
     def test_syrk_long_rows(self, source):
         A = _host(128, N_BAD)
@@ -177,3 +207,25 @@ class TestSpan4GiB:
         out = trnblas.gemm(1.0, Ad, Bd)
         assert torch.equal(out.cpu(), torch.matmul(Ad, Bd).cpu())
         assert _rel(out, A @ B) < 1e-5
+
+
+K_BIAS = 1_048_576  # 4 MiB fp32 rows, far below the span rule
+
+
+class TestLongKDiagonalBias:
+    """The diagonal bias of the plain device product A @ A.T at K = 1M (#154,
+    aws-neuron/aws-neuron-sdk#1517). For this A, window 12 (SDK 2.34) measured
+    -6.97e-5 at LNC=1 and -1.0e-8 at LNC=2. A is 512 MB on the device."""
+
+    @_headroom
+    def test_matmul_gram_diagonal(self):
+        A = _host(128, K_BIAS)
+        Ad = A.to(DEV)
+        assert not D._neuron_mm_unsafe(Ad, Ad.T)
+        bias = _diag_bias(torch.matmul(Ad, Ad.T), A)
+        if _lnc() == 1:
+            # The known bias: fails if it grows past 2x the measured value or
+            # turns positive. A fix shows up as test_syrk_long_rows' XPASS.
+            assert -1.4e-4 <= bias < 1e-6, f"LNC=1 diagonal bias {bias:.3e}"
+        else:
+            assert abs(bias) < 1e-6, f"LNC={_lnc()} diagonal bias {bias:.3e}"
