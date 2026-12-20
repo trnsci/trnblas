@@ -1026,18 +1026,68 @@ def _oz_device_split(X: torch.Tensor, k: int, per: str):
     return d, e
 
 
+# Split once (#184). In DF-SCF's K = Ym^T Ym, op(A) = Ym.mT and op(B) = Ym:
+# A's rows and B's columns are the same columns of the same matrix, split
+# per column the same way, so the two splits give the same digits and
+# exponents (in the device-split route at alkane20 / alkane40, about 0.11 /
+# 0.87 s per SCF iteration for the second split, #173). When op(A)'s split
+# view is op(B)'s (same storage, offset, shape and strides, split the same
+# way), B reuses A's `Digits`. The launches read the same digits, so the
+# bits do not change. TRNBLAS_OZAKI_SPLIT_ONCE=0 splits both operands.
+_OZ_SPLIT_ONCE = os.environ.get("TRNBLAS_OZAKI_SPLIT_ONCE", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+
+def _oz_split_views(A: torch.Tensor, B: torch.Tensor):
+    """(X, per, kmajor) of A and of B: the matrix each one's split reads and
+    how (the layouts of `ozaki.split_a` / `split_b`: a transposed view
+    splits as is, per column of A.mT / per row of B.mT)."""
+    if A.mT.is_contiguous() and not A.is_contiguous():
+        va = (A.mT, "col", True)
+    else:
+        va = (A, "row", False)
+    if B.mT.is_contiguous() and not B.is_contiguous():
+        vb = (B.mT, "row", False)
+    else:
+        vb = (B, "col", True)
+    return va, vb
+
+
+def _oz_same_split(va, vb) -> bool:
+    """True when the two splits read the same elements the same way."""
+    (Xa, pa, _), (Xb, pb, _) = va, vb
+    return (
+        pa == pb
+        and Xa.dtype == Xb.dtype
+        and Xa.device == Xb.device
+        and Xa.shape == Xb.shape
+        and Xa.stride() == Xb.stride()
+        and Xa.data_ptr() == Xb.data_ptr()
+    )
+
+
 def _ozaki_split_ab(device_split: bool):
     """`ozaki.run`'s splitter: `ozaki.split_a` / `split_b`, with each
     `ozaki.split` call on the device where it applies (same digits, same
     layouts), else on the host after a finiteness check (the device split's
-    inf / nan check is then missing)."""
+    inf / nan check is then missing). When both operands split the same
+    matrix the same way (op(A) = op(B)^T on the same storage), B reuses A's
+    split (`_OZ_SPLIT_ONCE`)."""
     from .. import ozaki
 
     def split_ab(A, B, k, empty):
+        va, vb = _oz_split_views(A, B)
+        once = _OZ_SPLIT_ONCE and _oz_same_split(va, vb)
         if not device_split:
-            return ozaki.split_a(A, k, empty), ozaki.split_b(B, k, empty)
+            da = ozaki.split_a(A, k, empty)
+            return da, (da if once else ozaki.split_b(B, k, empty))
 
         def one(X, per, kmajor):
+            X = X.contiguous()
             got = _oz_device_split(X, k, per)
             if got is None:
                 if not bool(torch.isfinite(X).all()):
@@ -1045,16 +1095,8 @@ def _ozaki_split_ab(device_split: bool):
                 got = ozaki.split(X, k, per=per, pad=(ozaki.TILE_K, ozaki.TILE_K), empty=empty)
             return ozaki.Digits(got[0], got[1], kmajor)
 
-        # the layouts of split_a / split_b: a transposed view splits as is
-        if A.mT.is_contiguous() and not A.is_contiguous():
-            da = one(A.mT, "col", True)
-        else:
-            da = one(A.contiguous(), "row", False)
-        if B.mT.is_contiguous() and not B.is_contiguous():
-            db = one(B.mT, "row", False)
-        else:
-            db = one(B.contiguous(), "col", True)
-        return da, db
+        da = one(*va)
+        return da, (da if once else one(*vb))
 
     return split_ab
 
