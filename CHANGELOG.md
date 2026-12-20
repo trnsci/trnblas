@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] — 2026-12-20
+
 ### Changed
 
 - `gemm_fp64` splits a Gram product's operand once (#184, #173 item 5).
@@ -24,7 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **The bits are unchanged**, since the reused digits are those the
     second split makes. The CPU tests check bitwise equality with and
     without the reuse. `TRNBLAS_OZAKI_SPLIT_ONCE=0` splits both operands.
-  - Device timings are pending the next hardware window.
+  - **Measured on Trn2** (window 12, Neuron SDK 2.34, LNC=2): K takes
+    about 35 % less time per call (69.07 → 44.88 ms at alkane20,
+    70.39 → 46.00 ms at alkane40), about −0.11 / −0.87 s per DF-SCF
+    iteration. Y is unchanged, and the bits equal 0.19.1.
 - The `gemm_fp64` device split kernels (`_ozaki_split_kernel`,
   `_ozaki_split_col_kernel`) spread their work across more engines (#186,
   #173 item 2).
@@ -51,8 +56,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **`TRNBLAS_OZAKI_SPLIT_ENGINES=vector`** runs the 0.19.1 kernels, as
     the new custom ops `trnblas::ozaki_split_vec` and
     `trnblas::ozaki_split_col_vec`.
-  - Expected: about 13–20 % less VectorE time per split tile. Device
-    timings are pending the next hardware window.
+  - **Measured on Trn2** (window 12, LNC=2): VectorE time per split tile
+    is 12–13 % lower, and ScalarE runs alongside VectorE, not after it.
+    Measured alone (with K split twice), Y + K is −0.047 / −0.355 s per
+    DF-SCF iteration at alkane20 / alkane40; with the split-once change
+    the K part halves. The bits equal 0.19.1.
 - The `gemm_fp64` slice-product kernel (`_ozaki_gemm_kernel`) loads its
   slices in fewer, larger DMAs, with hardware descriptor generation (#182).
   - **Why.** On Trn2 (#173) it loaded `a_t` and `b_t` once per (slice pair,
@@ -79,7 +87,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `trnblas::ozaki_gemm_auto` and `trnblas::ozaki_gemm_tile`.
   - The Ozaki II kernels (`ozaki2_kernels`), which share the matmul runs,
     keep the 0.19.1 loads.
-  - Device timings are pending the next hardware window.
+  - **Measured on Trn2** (window 12, LNC=2): K takes 16.0 % less time per
+    call at alkane20 and 8.2 % less at alkane40, and Y 3.8 % and 2.3 %
+    less: about −0.09 / −0.37 s per DF-SCF iteration. At LNC=1 (alkane20)
+    K takes 20.6 % less. The bits equal 0.19.1 at both LNC settings.
 
 ### Tests
 
