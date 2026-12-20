@@ -54,7 +54,15 @@ How it works:
    accumulation. The pairs of one diagonal s + t share a scale, so their K
    tiles are laid end to end and cut into PSUM groups of at most 4096 terms:
    4096 · 64 · 64 = 2²⁴, so every group sum is an exact integer. When K < 4096,
-   one group holds several pairs.
+   one group holds several pairs. The slices come into SBUF in chunks of up
+   to 32 K tiles, one DMA per (pair, operand, chunk), with hardware DMA
+   descriptor generation. When one output tile's slices fit in SBUF, each
+   slice is loaded once and serves every pair (#182). The matmuls and their
+   order do not change, so neither do the bits.
+   `TRNBLAS_OZAKI_GEMM_LOADS` selects the loads:
+   - `hwdge` (default): the loads above;
+   - `auto`: the same loads, with the descriptor generation left to the compiler;
+   - `tile`: the 0.19.1 loads, two per slice pair and K tile.
 3. **Eviction (device).** Each group is scaled by 2^(7(k−1−d)) on its way out
    of PSUM and folded into an SBUF fp32 TwoSum (hi, lo) pair on VectorE,
    diagonals smallest first.
