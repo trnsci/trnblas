@@ -68,7 +68,7 @@ since it's reused across all auxiliary basis indices `P`.
   (decision 2026-04-18, both gate cases well below 1 µHartree; see
   [Precision envelope](#precision-envelope) below). For the consumers that do
   need fp64 (SCF polish, GP refinement, trnsci/trnsci#129),
-  [`gemm_fp64`](api/level3.md#gemm_fp64a-b-slices8-transafalse-transbfalse)
+  [`gemm_fp64`](api/level3.md#gemm_fp64a-b-slices8-transafalse-transbfalse-schemeozaki1-modulinone-vectornone)
   (#22) splits fp64 operands into exact 7-bit bf16 integer slices, sums slice
   products in exact fp32 PSUM groups of 4096 terms, and folds the groups into a
   VectorE TwoSum pair. It reaches host fp64 BLAS accuracy at 8 slices and is
@@ -123,3 +123,37 @@ error in T = B_i @ B_j.T is O(sqrt(naux) × 6e-8). With naux = 1536
 The pair-loop accumulation error grows as O(nocc² × nvir² × sqrt(naux) × ε).
 At glycine/cc-pVDZ (nocc=20, nvir=75, naux≈300), the theoretical FP32
 floor is ~5e-5 Ha — which sets the tolerance in `test_precision_envelope`.
+
+### Long-K fp32 products at LNC=1 ([#154](https://github.com/trnsci/trnblas/issues/154))
+
+At LNC=1 (`NEURON_LOGICAL_NC_CONFIG=1`), the Neuron device's fp32 product
+carries a one-signed bias at long K. **fp32 products with K ≳ 10^5 at LNC=1
+carry a relative bias of about 1e-4 on the diagonal of A·Aᵀ**, where every
+term of the sum is positive. The bias grows with K, sublinearly. Plain
+`torch.matmul` on the device shows it too, so the cause is the device
+product, not trnblas. It is reported upstream as
+[aws-neuron/aws-neuron-sdk#1517](https://github.com/aws-neuron/aws-neuron-sdk/issues/1517).
+
+Measured on Trn2 (Neuron SDK 2.34, runtime 2.36.8), for A = `randn(128, K)`
+in fp32 against host fp64:
+
+| LNC | K | mean relative diagonal bias of A·Aᵀ | off-diagonal relative error |
+|---|---|---|---|
+| 1 | 1,048,576 | −7.0e-5 | 2.3e-6 |
+| 1 | 8,388,480 | −1.63e-4 | 6.4e-6 |
+| 2 | 1,048,576 | −1.0e-8 | 4.3e-7 |
+| 2 | 8,388,480 | −1.1e-8 | 5.1e-7 |
+
+- Every diagonal entry is low by nearly the same relative amount; at LNC=2
+  the error is unbiased and at the host fp32 level.
+- trnblas does not chunk K to work around it. Run long-K fp32 products at
+  LNC=2 (the Trn2 default) where 1e-4 matters.
+- The fp64-class Ozaki path,
+  [`gemm_fp64`](api/level3.md#gemm_fp64a-b-slices8-transafalse-transbfalse-schemeozaki1-modulinone-vectornone),
+  is unaffected. Its slice partials are exact integers in fp32, so the
+  accumulation cannot round them, and its results are bitwise the same at
+  LNC=1 and LNC=2.
+- In the device tests, `test_syrk_long_rows` (K = 8.4M) is a strict xfail at
+  LNC=1, so an upstream fix shows up as an unexpected pass, and
+  `TestLongKDiagonalBias` fails if the bias at K = 1M grows past 2x its
+  measured value.

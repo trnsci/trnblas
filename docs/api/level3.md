@@ -14,6 +14,15 @@ NKI GEMM at every measured shape) and host operands on the host CPU or as
 upload + aten, by measured time (v0.9.0). Falls back to `torch.matmul` on
 CPU/GPU.
 
+**LNC=1, long K.** At LNC=1, the device's fp32 products (`gemm`,
+`batched_gemm`, `syrk`, and plain `torch.matmul`) with K ≳ 10^5 carry a
+relative bias of about 1e-4, seen on the diagonal of A·Aᵀ (−7e-5 at
+K = 1M, −1.6e-4 at K = 8.4M)
+([#154](https://github.com/trnsci/trnblas/issues/154),
+[aws-neuron/aws-neuron-sdk#1517](https://github.com/aws-neuron/aws-neuron-sdk/issues/1517)).
+LNC=2 does not show it, and `gemm_fp64` is unaffected. See
+[Precision envelope](../architecture.md#long-k-fp32-products-at-lnc1-154).
+
 ## `batched_gemm(alpha, A, B, beta=0.0, C=None, transA=False, transB=False)`
 
 Batched GEMM over the leading dimension — used for DF-MP2 tensor contractions

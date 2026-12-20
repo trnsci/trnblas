@@ -313,3 +313,44 @@ class TestHeadroomRetry:
         with pytest.raises(type(err)):
             body(1)
         assert calls == [1]
+
+
+class TestLnc1LongKBias:
+    """The device span tests at LNC=1 (#154, aws-neuron/aws-neuron-sdk#1517):
+    the strict xfail on test_syrk_long_rows only, and the bias helper."""
+
+    def test_only_syrk_long_rows_xfails_and_only_at_lnc1(self):
+        import test_neuron_span_device as T
+
+        from trnblas.nki.fp64_kernels import lnc
+
+        def xfails(name):
+            marks = getattr(getattr(T.TestSpan4GiB, name), "pytestmark", [])
+            return [m for m in marks if m.name == "xfail"]
+
+        (mark,) = xfails("test_syrk_long_rows")
+        assert mark.args == (lnc() == 1,)
+        assert mark.kwargs["strict"] is True and mark.kwargs["raises"] is AssertionError
+        assert "#154" in mark.kwargs["reason"] and "aws-neuron-sdk#1517" in mark.kwargs["reason"]
+        others = [n for n in vars(T.TestSpan4GiB) if n.startswith("test_")]
+        assert all(not xfails(n) for n in others if n != "test_syrk_long_rows")
+
+    @pytest.mark.parametrize("env, want", [(None, 2), ("2", 2), ("1", 1)])
+    def test_lnc_reads_the_env(self, monkeypatch, env, want):
+        from trnblas.nki.fp64_kernels import lnc
+
+        if env is None:
+            monkeypatch.delenv("NEURON_LOGICAL_NC_CONFIG", raising=False)
+        else:
+            monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", env)
+        assert lnc() == want
+
+    def test_diag_bias(self):
+        from test_neuron_span_device import _diag_bias
+
+        A = torch.randn(16, 4096, generator=torch.Generator().manual_seed(0))
+        C = A.double() @ A.double().T
+        C.diagonal().mul_(1 - 1e-4)
+        C[0, 1] += 1.0  # off-diagonal entries do not count
+        assert abs(_diag_bias(C.float(), A) + 1e-4) < 1e-6
+        assert abs(_diag_bias(A @ A.T, A)) < 1e-6
