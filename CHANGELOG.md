@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] — 2026-12-23
+
 ### Changed
 
 - `gemm_fp64` (Ozaki I) runs two diagonals per pass over K from K = 4096 on
@@ -81,6 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       5.05 against 7.24 ms (−30 %), alkane40 10.79 against 12.64 ms (−15 %).
     - `gemm_fp64` K call end to end: −8 % at alkane20 and −5 % at alkane40.
       The Y calls (KT < 32) are unchanged.
+    - DF-SCF (staged-precision exemplar, alkane40, quiet chip): K per call
+      −5.5 %, steady iteration −0.4 to −0.6 %. Iteration counts are
+      unchanged, and the energies are within 2e-12 Ha of `=1`.
     - Checks: `tests/test_ozaki_neuron.py` (`test_diag_pass_*`) and
       `scripts/probe_ozaki_diag_pass.py`.
 
