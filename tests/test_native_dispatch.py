@@ -40,6 +40,9 @@ EXPECTED_OPS = GEMM_OPS | {
     "ozaki_gemm",
     "ozaki_gemm_auto",
     "ozaki_gemm_tile",
+    "ozaki_gemm_dp1",
+    "ozaki_gemm_auto_dp1",
+    "ozaki_gemm_tile_dp1",
     "ozaki_emax",
     "ozaki_emax_col",
     "ozaki_split",
@@ -466,6 +469,9 @@ def native_stub(monkeypatch):
         "_ozaki_gemm_kernel",
         "_ozaki_gemm_auto_kernel",
         "_ozaki_gemm_tile_kernel",
+        "_ozaki_gemm_dp1_kernel",
+        "_ozaki_gemm_auto_dp1_kernel",
+        "_ozaki_gemm_tile_dp1_kernel",
         *DEVICE_SPLIT_KERNELS,
     ):
         monkeypatch.setattr(dispatch, name, sentinel(name), raising=False)
@@ -502,7 +508,11 @@ def native_stub(monkeypatch):
         "pair_energy_sym", lambda bi, Bw, eoi, eow, vc, vr: torch.zeros(pair, Bw.shape[0])
     )
     for name in ("ozaki_gemm", "ozaki_gemm_auto", "ozaki_gemm_tile"):  # slice loads, #182
-        ops[name] = rec(name, lambda at, b: torch.from_numpy(ozaki.reference_from_digits(at, b)))
+        for dp, suffix in ((2, ""), (1, "_dp1")):  # and schedules, #192: each op its own
+            ops[name + suffix] = rec(
+                name + suffix,
+                lambda at, b, dp=dp: torch.from_numpy(ozaki.reference_from_digits(at, b, dp)),
+            )
     for name, fn in device_split_ops().items():
         ops[name] = rec(name, fn)
     # the gemm_fp64 device combine (#125) launches through fp64_kernels.call
@@ -628,6 +638,57 @@ class TestHostWrappersOnNativePath:
         monkeypatch.setenv("TRNBLAS_OZAKI_GEMM_LOADS", "chunk")
         with pytest.raises(ValueError, match="TRNBLAS_OZAKI_GEMM_LOADS"):
             dispatch._oz_gemm_loads()
+
+    @pytest.mark.parametrize("loads", ["hwdge", "auto", "tile"])
+    @pytest.mark.parametrize("value,dp", [("", 2), ("2", 2), (" 1 ", 1)])
+    def test_gemm_fp64_diag_pass_env_picks_the_kernel(
+        self, native_stub, monkeypatch, loads, value, dp
+    ):
+        """TRNBLAS_OZAKI_DIAG_PASS (#192) picks the schedule's kernels (the
+        `_dp1` ops run the 0.20.0 one), read at each call, and the result is
+        the host reference under the same setting. K = 4200 is 33 K tiles,
+        where the two schedules give different bits."""
+        monkeypatch.setenv("TRNBLAS_OZAKI_GEMM_LOADS", loads)
+        monkeypatch.setenv(ozaki.DIAG_PASS_ENV, value)
+        A = torch.randn(130, 4200, dtype=torch.float64)
+        B = torch.randn(4200, 70, dtype=torch.float64)
+        out = trnblas.gemm_fp64(A, B)
+        op = "ozaki_gemm" if loads == "hwdge" else f"ozaki_gemm_{loads}"
+        want = op + ("_dp1" if dp == 1 else "")
+        assert [c for c in native_stub if c.startswith("ozaki_gemm")] == [want]
+        assert torch.equal(out, ozaki.reference_gemm(A, B))
+        assert torch.equal(out, ozaki.reference_gemm(A, B, diag_pass=dp))
+        assert not torch.equal(out, ozaki.reference_gemm(A, B, diag_pass=3 - dp))
+
+    def test_gemm_fp64_diag_pass_is_read_once_per_call(self, native_stub, monkeypatch):
+        """One gemm_fp64 call keeps one schedule over all its launches, and
+        the next call reads the variable again."""
+        from trnblas import ozaki as oz
+
+        monkeypatch.setattr(oz, "LAUNCH_M", 128)  # several M blocks: several launches
+        A = torch.randn(300, 4200, dtype=torch.float64)
+        B = torch.randn(4200, 600, dtype=torch.float64)
+        real = dispatch._oz_gemm_loads
+        seen: list = []
+
+        def flip(dp=None):  # change the variable under a running call
+            seen.append(dp)
+            monkeypatch.setenv(oz.DIAG_PASS_ENV, "2" if len(seen) % 2 else "1")
+            return real(dp)
+
+        monkeypatch.setenv(oz.DIAG_PASS_ENV, "1")
+        monkeypatch.setattr(dispatch, "_oz_gemm_loads", flip)
+        out = trnblas.gemm_fp64(A, B)
+        assert len(seen) >= 3 and set(seen) == {1}
+        assert set(c for c in native_stub if c.startswith("ozaki_gemm")) == {"ozaki_gemm_dp1"}
+        assert torch.equal(out, ozaki.reference_gemm(A, B, diag_pass=1))
+
+    def test_gemm_fp64_diag_pass_env_rejects_unknown(self, native_stub, monkeypatch):
+        monkeypatch.setenv(ozaki.DIAG_PASS_ENV, "3")
+        with pytest.raises(ValueError, match=ozaki.DIAG_PASS_ENV):
+            dispatch._oz_gemm_loads()
+        with pytest.raises(ValueError, match=ozaki.DIAG_PASS_ENV):
+            dispatch._ozaki_launcher()
 
     def test_gemm_fp64_ozaki2_uses_residue_and_crt_ops(self, native_stub):
         A = torch.randn(130, 300, dtype=torch.float64)

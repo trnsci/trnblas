@@ -909,31 +909,48 @@ _OZ_GEMM_LOADS = {
     "tile": ("_ozaki_gemm_tile_kernel", "ozaki_gemm_tile"),
 }
 
+# The accumulation schedule (#192, `ozaki.resolve_diag_pass`):
+# TRNBLAS_OZAKI_DIAG_PASS=2 (default) runs the kernels above, with the pass
+# schedule at Kp >= 4096; =1 runs their `_dp1` twins (custom ops
+# `trnblas::ozaki_gemm_dp1`, `_auto_dp1`, `_tile_dp1`), the 0.20.0 schedule
+# bit for bit. The bits differ between the two at Kp >= 4096, so one
+# gemm_fp64 call reads the setting once (`_ozaki_launcher`), and the host
+# reference (`ozaki.reference_from_digits`) reads the same variable. The
+# variants are separate kernels, not an env read in a kernel: the trace cache
+# keys on neither (`tests/test_trace_cache_safety.py`).
 
-def _oz_gemm_loads() -> tuple:
+
+def _oz_gemm_loads(diag_pass=None) -> tuple:
     """(kernel, native op name) of the Ozaki kernel for TRNBLAS_OZAKI_GEMM_LOADS
-    (read at each launch; default "hwdge")."""
+    (read at each launch; default "hwdge") and the schedule `diag_pass`
+    (None: TRNBLAS_OZAKI_DIAG_PASS, see `ozaki.resolve_diag_pass`)."""
+    from .. import ozaki
+
     v = os.environ.get("TRNBLAS_OZAKI_GEMM_LOADS", "").strip().lower() or "hwdge"
     if v not in _OZ_GEMM_LOADS:
         raise ValueError(
             f"TRNBLAS_OZAKI_GEMM_LOADS must be one of {sorted(_OZ_GEMM_LOADS)}, got {v!r}"
         )
     name, op = _OZ_GEMM_LOADS[v]
+    if ozaki.resolve_diag_pass(diag_pass) == 1:
+        name, op = name.replace("_kernel", "_dp1_kernel"), op + "_dp1"
     return globals()[name], op
 
 
-def _ozaki_launcher(keep_on_device: bool = False):
+def _ozaki_launcher(keep_on_device: bool = False, diag_pass=None):
     """`ozaki.run`'s launch for one gemm_fp64 call: the NKI kernel on K-major
     device slices (uploaded once when they fit, see `_OZ_RESIDENT_BYTES`), or
     under the simulator on host slices. Returns fp32 (2, mb, nb): on the
     host, or left on the device with `keep_on_device` (for the device
-    combine, #125)."""
+    combine, #125). The schedule (`diag_pass`, None: TRNBLAS_OZAKI_DIAG_PASS)
+    is read once here, so every launch of the call uses the same one."""
     from .. import ozaki
 
     cache: dict = {}
+    dp = ozaki.resolve_diag_pass(diag_pass)
 
     def launch(da, db, m, kk, n):
-        kernel, op = _oz_gemm_loads()
+        kernel, op = _oz_gemm_loads(dp)
         if _use_simulator():
             at, bt = ozaki.host_blocks(da, db, m, kk, n)
             _check_kernel_operands(op, at, bt)
@@ -1523,6 +1540,9 @@ _KERNEL_DTYPES: dict[str, frozenset] = {
     "ozaki_gemm": frozenset({torch.bfloat16}),  # integer slices, #22
     "ozaki_gemm_auto": frozenset({torch.bfloat16}),  # its load variants, #182
     "ozaki_gemm_tile": frozenset({torch.bfloat16}),
+    "ozaki_gemm_dp1": frozenset({torch.bfloat16}),  # the 0.20.0 schedule, #192
+    "ozaki_gemm_auto_dp1": frozenset({torch.bfloat16}),
+    "ozaki_gemm_tile_dp1": frozenset({torch.bfloat16}),
     "ozaki_emax": frozenset({torch.int32}),  # raw fp64 bits, #123
     "ozaki_split": frozenset({torch.int32, torch.float32}),  # raw bits + exponent constants
     "ozaki_emax_col": frozenset({torch.int32}),
@@ -3552,12 +3572,41 @@ def _lnc_sizes(D, T):
 _OZ_CHUNK_BYTES = 24 * 1024  # per partition: a streamed chunk of a and b
 _OZ_KEEP_BYTES = 96 * 1024  # per partition: slices kept for a whole tile
 
+# Diagonal passes (#192, `ozaki.pass_schedule`, the default schedule): at
+# KT >= 32 the kernel streams K once per pass of two diagonals (d, d - 1), in
+# chunks of A_0..A_d and B_0..B_d that feed both diagonals' pairs: 40 slice
+# reads per output tile at k = 8, against 72 with one stream per pair.
+# - SBUF. A pass chunk takes _OZ_PASS_BYTES = _OZ_CHUNK_BYTES (24 KiB per
+#   partition), the same budget as a per-pair chunk: (d + 1) (256 TM + 2 W)
+#   bytes per K tile, so 2 / 2 / 4 / 8 K tiles at d = 7 / 5 / 3 / 1 for the
+#   DF-SCF K call (TM 2, W 490: 23.3 KiB at d = 7). The device decided this
+#   (trnblas#193, Trn2 window 13): chunks that took the unused keep budget too
+#   (120 KiB, 8 K tiles and 93.3 KiB at d = 7) were not double-buffered, so
+#   each chunk's loads waited for the previous chunk's matmuls; the K call
+#   read 44 % fewer slice bytes and was not faster than 0.20.0 (alkane20 7.26
+#   against 7.24 ms, alkane40 13.64 against 12.64). At 24 KiB the loads run
+#   under the matmuls again (Tensor busy 98 % of the span at alkane20):
+#   5.05 and 10.79 ms, -30 % and -15 %. 48 and 12 KiB were slower than 24.
+#   The pass's second diagonal folds into a (hi2, lo2) of its own
+#   (`ozaki.fold_passes`), 8 TM W bytes beside the tile's (hi, lo): 7.7 KiB
+#   at TM 2, W 490, 16 KiB at most (TM 2, W 1024).
+# - PSUM. The shared walk keeps one open group per diagonal, 2 TM NS banks
+#   of the _OZ_PSUM_BANKS: 4 at TM 2 with one sub-tile (the other 4 hold each
+#   diagonal's next group while the last one is evicted), all 8 at TM 2 with
+#   two. A tile that cannot hold the two open groups (and the "tile" loads)
+#   computes the same groups in the same order one at a time, each pair
+#   streamed on its own. Loads never change the bits: every group sum is an
+#   exact integer, and each diagonal's groups fold in K order into its own
+#   (hi, lo) of the pass (`ozaki.fold_passes`), whatever the interleaving.
+_OZ_PASS_BYTES = _OZ_CHUNK_BYTES  # 24 KiB: double-buffered on device (see above)
+_OZ_PSUM_BANKS = 8  # 2 KiB per partition each: one (128, <= 512) fp32 tile
 
-def _oz_chunk(per):
+
+def _oz_chunk(per, budget=_OZ_CHUNK_BYTES):
     """K tiles per streamed chunk: the largest power of two up to the
-    32-tile PSUM group whose `per` bytes per K tile fit _OZ_CHUNK_BYTES."""
+    32-tile PSUM group whose `per` bytes per K tile fit `budget`."""
     c = 32
-    while c > 1 and c * per > _OZ_CHUNK_BYTES:
+    while c > 1 and c * per > budget:
         c //= 2
     return c
 
@@ -3568,6 +3617,19 @@ def _oz_keep(k, KT, TM, W):
     if a + b <= _OZ_KEEP_BYTES:
         return True, True
     return 2 * a <= _OZ_KEEP_BYTES, False
+
+
+def _oz_pass_chunk(D, TM, W, keep_a, keep_b):
+    """K tiles per chunk of a pass whose larger diagonal is D: A_0..A_D
+    (unless a's slices are kept) and B_0..B_D (unless b's are kept)."""
+    per = (D + 1) * ((0 if keep_a else 256 * TM) + (0 if keep_b else 2 * W))
+    return _oz_chunk(per, _OZ_PASS_BYTES)
+
+
+def _oz_pass_shared(TM, NS, mode):
+    """Whether a pass shares its loads across both diagonals: chunked loads
+    and one open PSUM group per diagonal (2 TM NS banks) within PSUM."""
+    return mode != "tile" and 2 * TM * NS <= _OZ_PSUM_BANKS
 
 
 def _lnc_tm(K, itemsize):
@@ -4125,26 +4187,38 @@ if HAS_NKI:
         """Evict one PSUM group: p = group * scale (exact: an integer times a
         power of two), then (hi, lo) += p by Knuth TwoSum, in place. The op
         order is that of `ozaki._two_sum32` (the bitwise reference)."""
-        f32 = nl.float32
         for i in range(TM):
             for j in range(len(nsizes)):
                 shape = (128, nsizes[j])
-                p = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
-                s = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
-                bb = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
-                t = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
-                e1 = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
-                e2 = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
-                h, w = hi[i][j], lo[i][j]
+                p = nl.ndarray(shape, dtype=nl.float32, buffer=nl.sbuf)
                 nisa.tensor_scalar(dst=p, data=ps[i][j], op0=nl.multiply, operand0=scale)
-                nisa.tensor_tensor(dst=s, data1=h, data2=p, op=nl.add)
-                nisa.tensor_tensor(dst=bb, data1=s, data2=h, op=nl.subtract)
-                nisa.tensor_tensor(dst=t, data1=s, data2=bb, op=nl.subtract)
-                nisa.tensor_tensor(dst=e1, data1=h, data2=t, op=nl.subtract)
-                nisa.tensor_tensor(dst=e2, data1=p, data2=bb, op=nl.subtract)
-                nisa.tensor_tensor(dst=t, data1=e1, data2=e2, op=nl.add)
-                nisa.tensor_tensor(dst=w, data1=w, data2=t, op=nl.add)
-                nisa.tensor_copy(src=s, dst=h)
+                _oz_two_sum(hi[i][j], lo[i][j], p, shape)
+
+    def _oz_two_sum(h, w, p, shape):
+        """(h, w) += p by Knuth TwoSum, in place, in `ozaki._two_sum32`'s op
+        order; all three fp32 SBUF tiles of `shape`."""
+        f32 = nl.float32
+        s = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
+        bb = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
+        t = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
+        e1 = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
+        e2 = nl.ndarray(shape, dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=s, data1=h, data2=p, op=nl.add)
+        nisa.tensor_tensor(dst=bb, data1=s, data2=h, op=nl.subtract)
+        nisa.tensor_tensor(dst=t, data1=s, data2=bb, op=nl.subtract)
+        nisa.tensor_tensor(dst=e1, data1=h, data2=t, op=nl.subtract)
+        nisa.tensor_tensor(dst=e2, data1=p, data2=bb, op=nl.subtract)
+        nisa.tensor_tensor(dst=t, data1=e1, data2=e2, op=nl.add)
+        nisa.tensor_tensor(dst=w, data1=w, data2=t, op=nl.add)
+        nisa.tensor_copy(src=s, dst=h)
+
+    def _oz_zeros(TM, nsizes):
+        """One fp32 (hi or lo) accumulator of a tile: TM x len(nsizes) SBUF
+        tiles of zeros."""
+        return [
+            [nl.zeros((128, ns), dtype=nl.float32, buffer=nl.sbuf) for ns in nsizes]
+            for _ in range(TM)
+        ]
 
     def _oz_psum(TM, nsizes):
         """One PSUM group: TM x len(nsizes) fp32 tiles, left uninitialised.
@@ -4235,34 +4309,118 @@ if HAS_NKI:
             for kk in range(c):
                 _oz_mm_at(A, ia + kk, B, ib + kk, ps, TM, nsizes, kt + kk > 0 or not first)
 
-    def _oz_tile(at, b, out, m0, TM, n0, nsizes, mode, keep_a):
-        """TM M tiles (128 rows each) x N sub-tiles `nsizes` (each <= 512) of
-        the (hi, lo) output, from row m0 and column n0.
+    def _oz_pass(at, b, acc, m0, TM, n0, nsizes, L, diags, order):
+        """One pass of `ozaki.pass_schedule` with shared loads (#192).
 
-        Diagonals d = k-1 .. 0 (smallest first), and within a diagonal the
-        PSUM groups of `ozaki.diag_groups` (all loops unroll at trace time).
-        With KT >= 32 K tiles, each pair (s, t) = (j, d - j) is its own run
-        of 32-tile groups plus a remainder; with KT < 32, a group holds
-        32 // KT whole pairs. Each group's integer sum is exact in PSUM and
-        is evicted by `_oz_evict`. `keep_a` (a dict, or None) holds the M
-        block's kept a slices (`_oz_mblock`); b's are kept per tile when
-        `_oz_keep` says they fit."""
-        k = at.shape[0]
+        K streams once, in chunks of A_0..A_D and B_0..B_D (D = diags[0],
+        `_oz_pass_chunk`), and every K tile goes into the open group of each
+        diagonal of the pass: per stationary column block of A_s, the pairs
+        (s, d - s) of both diagonals back to back. Groups are evicted in
+        `order`, each as soon as its last K tile is in, so at most one group
+        per diagonal is open; diagonal diags[i] folds into acc[i], its
+        (hi, lo) of the pass (`ozaki.fold_passes`). A group's first matmul
+        into each of its PSUM tiles opens it (accumulate=False). Matmul order
+        within a group does not matter: its sum is an exact integer."""
         KT = at.shape[1] // 128
         NS = len(nsizes)
-        noff = [sum(nsizes[:j]) for j in range(NS)]
         W = sum(nsizes)
-        kb = _oz_keep(k, KT, TM, W)[1] and keep_a is not None
-        per = (0 if keep_a is not None else 256 * TM) + (0 if kb else 2 * W)
-        L = {"mode": mode, "chunk": _oz_chunk(per), "a": keep_a, "b": {} if kb else None}
-        hi = [
-            [nl.zeros((128, ns), dtype=nl.float32, buffer=nl.sbuf) for ns in nsizes]
-            for _ in range(TM)
-        ]
-        lo = [
-            [nl.zeros((128, ns), dtype=nl.float32, buffer=nl.sbuf) for ns in nsizes]
-            for _ in range(TM)
-        ]
+        mode = L["mode"]
+        D = diags[0]
+        C = _oz_pass_chunk(D, TM, W, L["a"] is not None, L["b"] is not None)
+        span = []  # K tiles [k0, k1) of each group: all its runs cover the same ones
+        for _d, _scale, g in order:
+            k0, n = g[0][2], g[0][3]
+            assert all((r[2], r[3]) == (k0, n) for r in g), "a pass group spans one K range"
+            span.append((k0, k0 + n))
+        mine = {d: [q for q in range(len(order)) if order[q][0] == d] for d in diags}
+        for d in diags:  # each diagonal's groups tile K, in K order
+            ends = [0] + [span[q][1] for q in mine[d]]
+            assert [span[q][0] for q in mine[d]] == ends[:-1] and ends[-1] == KT
+        cur = {d: 0 for d in diags}
+        ps: dict = {}
+        opened: set = set()
+        nxt = 0  # the next group of `order` to evict
+        for c0 in range(0, KT, C):
+            c = min(C, KT - c0)
+            r = c0 * 128
+            A = [
+                _oz_ld(at, s, r, c, m0, 128 * TM, L["a"], nisa.engine.sync, mode)
+                for s in range(D + 1)
+            ]
+            B = [_oz_ld(b, t, r, c, n0, W, L["b"], nisa.engine.scalar, mode) for t in range(D + 1)]
+            for kk in range(c):
+                j = c0 + kk
+                live = []
+                for d in diags:
+                    while span[mine[d][cur[d]]][1] <= j:
+                        cur[d] += 1
+                    q = mine[d][cur[d]]
+                    if q not in ps:
+                        ps[q] = _oz_psum(TM, nsizes)
+                    live.append((d, q))
+                for i in range(TM):
+                    for s in range(D + 1):
+                        As, ia = A[s]
+                        for d, q in live:
+                            if s > d:
+                                continue
+                            Bt, ib = B[d - s]
+                            off = 0
+                            for jn in range(NS):
+                                nisa.nc_matmul(
+                                    dst=ps[q][i][jn],
+                                    stationary=As[0:128, ia + kk, i * 128 : (i + 1) * 128],
+                                    moving=Bt[0:128, ib + kk, off : off + nsizes[jn]],
+                                    accumulate=(q, i, jn) in opened,
+                                )
+                                opened.add((q, i, jn))
+                                off += nsizes[jn]
+                while nxt < len(order) and span[nxt][1] <= j + 1:
+                    h, w = acc[diags.index(order[nxt][0])]
+                    _oz_evict(ps.pop(nxt), h, w, order[nxt][1], TM, nsizes)
+                    nxt += 1
+        assert nxt == len(order) and not ps
+
+    def _oz_passes(at, b, hi, lo, m0, TM, n0, nsizes, L):
+        """The pass schedule (#192, KT >= 32), pass by pass in
+        `ozaki.pass_schedule` order. A pass (d, d - 1) folds d into (hi, lo)
+        and d - 1 into a (hi2, lo2) of its own from zero, which then folds
+        into (hi, lo), hi2 then lo2 (`ozaki.fold_passes`). With chunked
+        loads and PSUM room for one open group per diagonal
+        (`_oz_pass_shared`) a pass shares its loads (`_oz_pass`); otherwise
+        the same groups are computed and evicted in the same order one at a
+        time, each pair's run loaded on its own (`_oz_run` with the tile's
+        plan `L`). Both give the same bits."""
+        from .. import ozaki
+
+        share = _oz_pass_shared(TM, len(nsizes), L["mode"])
+        for diags, order in ozaki.pass_schedule(at.shape[0], at.shape[1] // 128):
+            acc = [(hi, lo)]
+            if len(diags) > 1:
+                acc.append((_oz_zeros(TM, nsizes), _oz_zeros(TM, nsizes)))
+            if share:
+                _oz_pass(at, b, acc, m0, TM, n0, nsizes, L, diags, order)
+            else:
+                for d, scale, grp in order:
+                    ps = _oz_psum(TM, nsizes)
+                    for i, (s, t, k0, n) in enumerate(grp):
+                        _oz_run(at, b, ps, s, t, k0 * 128, n, m0, TM, n0, nsizes, i == 0, L)
+                    h, w = acc[diags.index(d)]
+                    _oz_evict(ps, h, w, scale, TM, nsizes)
+            if len(diags) > 1:
+                h2, l2 = acc[1]
+                for i in range(TM):
+                    for j in range(len(nsizes)):
+                        shape = (128, nsizes[j])
+                        _oz_two_sum(hi[i][j], lo[i][j], h2[i][j], shape)
+                        _oz_two_sum(hi[i][j], lo[i][j], l2[i][j], shape)
+
+    def _oz_diags(at, b, hi, lo, m0, TM, n0, nsizes, L):
+        """The 0.20.0 schedule (and the pass schedule at KT < 32): diagonals
+        d = k-1 .. 0 (smallest first), each in the groups of
+        `ozaki.diag_groups(KT, d, 1)`, every group evicted as it completes."""
+        k = at.shape[0]
+        KT = at.shape[1] // 128
         for d in range(k - 1, -1, -1):
             scale = float(2 ** (7 * (k - 1 - d)))
             if KT >= 32:
@@ -4297,6 +4455,33 @@ if HAS_NKI:
                         jp = jp0 + jj + 1
                         _oz_run(at, b, ps, jp, d - jp, 0, KT, m0, TM, n0, nsizes, False, L)
                     _oz_evict(ps, hi, lo, scale, TM, nsizes)
+
+    def _oz_tile(at, b, out, m0, TM, n0, nsizes, mode, keep_a, dp):
+        """TM M tiles (128 rows each) x N sub-tiles `nsizes` (each <= 512) of
+        the (hi, lo) output, from row m0 and column n0, in the schedule `dp`
+        (`ozaki.schedule` with diag_pass dp; all loops unroll at trace time).
+
+        With KT < 32 (either schedule), diagonals d = k-1 .. 0 (smallest
+        first), each in groups of 32 // KT whole pairs. With KT >= 32 the
+        pass schedule (dp 2) runs `_oz_passes`; the 0.20.0 schedule (dp 1)
+        runs each pair (s, t) = (j, d - j) as its own 32-tile groups plus a
+        remainder. Each group's integer sum is exact in PSUM and is evicted
+        by `_oz_evict` (with dp 2 at KT >= 32, into its pass's accumulator). `keep_a` (a dict, or None) holds the M block's kept a
+        slices (`_oz_mblock`); b's are kept per tile when `_oz_keep` says
+        they fit."""
+        k = at.shape[0]
+        KT = at.shape[1] // 128
+        NS = len(nsizes)
+        noff = [sum(nsizes[:j]) for j in range(NS)]
+        W = sum(nsizes)
+        kb = _oz_keep(k, KT, TM, W)[1] and keep_a is not None
+        per = (0 if keep_a is not None else 256 * TM) + (0 if kb else 2 * W)
+        L = {"mode": mode, "chunk": _oz_chunk(per), "a": keep_a, "b": {} if kb else None}
+        hi, lo = _oz_zeros(TM, nsizes), _oz_zeros(TM, nsizes)
+        if dp == 2 and KT >= 32:
+            _oz_passes(at, b, hi, lo, m0, TM, n0, nsizes, L)
+        else:
+            _oz_diags(at, b, hi, lo, m0, TM, n0, nsizes, L)
         for i in range(TM):
             r = m0 + i * 128
             for j in range(NS):
@@ -4304,7 +4489,7 @@ if HAS_NKI:
                 nl.store(out[0, r : r + 128, c : c + nsizes[j]], value=hi[i][j])
                 nl.store(out[1, r : r + 128, c : c + nsizes[j]], value=lo[i][j])
 
-    def _oz_mblock(at, b, out, m0, TM, c0, NP, mode):
+    def _oz_mblock(at, b, out, m0, TM, c0, NP, mode, dp):
         """Columns [c0, c0 + NP) of one M block: N super-tiles of two
         512-column PSUM sub-tiles, then the tail. a's slices are kept for
         all of them when `_oz_keep` allows it at the widest tile."""
@@ -4313,12 +4498,14 @@ if HAS_NKI:
         keep = mode != "tile" and _oz_keep(at.shape[0], at.shape[1] // 128, TM, W)[0]
         ka = {} if keep else None
         for nb in nl.affine_range(NF):
-            _oz_tile(at, b, out, m0, TM, c0 + nb * 1024, [512, 512], mode, ka)
+            _oz_tile(at, b, out, m0, TM, c0 + nb * 1024, [512, 512], mode, ka, dp)
         if NP - NF * 1024:
-            _oz_tile(at, b, out, m0, TM, c0 + NF * 1024, _lnc_sizes(NP - NF * 1024, 512), mode, ka)
+            tail = _lnc_sizes(NP - NF * 1024, 512)
+            _oz_tile(at, b, out, m0, TM, c0 + NF * 1024, tail, mode, ka, dp)
 
-    def _oz_gemm(at, b, mode):
-        """The body of `_ozaki_gemm_kernel` with slice loads `mode`."""
+    def _oz_gemm(at, b, mode, dp):
+        """The body of `_ozaki_gemm_kernel` with slice loads `mode` and the
+        schedule `dp` (2: the pass schedule, 1: the 0.20.0 schedule)."""
         Mp = at.shape[2]
         N = b.shape[2]
         out = nl.ndarray((2, Mp, N), dtype=nl.float32, buffer=nl.shared_hbm)
@@ -4326,15 +4513,15 @@ if HAS_NKI:
         MT = Mp // 128
         if n_prog > 1 and MT <= 2 and N >= 2:  # split the columns
             NPP = (N + n_prog - 1) // n_prog
-            _oz_mblock(at, b, out, 0, MT, nl.program_id(0) * (N - NPP), NPP, mode)
+            _oz_mblock(at, b, out, 0, MT, nl.program_id(0) * (N - NPP), NPP, mode, dp)
             return out
         MPT = (MT + n_prog - 1) // n_prog
         r0 = nl.program_id(0) * ((MT - MPT) * 128) if n_prog > 1 else 0
         NB = MPT // 2
         for mb in nl.affine_range(NB):
-            _oz_mblock(at, b, out, r0 + mb * 256, 2, 0, N, mode)
+            _oz_mblock(at, b, out, r0 + mb * 256, 2, 0, N, mode, dp)
         if MPT % 2:
-            _oz_mblock(at, b, out, r0 + NB * 256, 1, 0, N, mode)
+            _oz_mblock(at, b, out, r0 + NB * 256, 1, 0, N, mode, dp)
         return out
 
     @nki.jit
@@ -4350,23 +4537,43 @@ if HAS_NKI:
         columns instead, so the programs do not load the same moving data.
         Every output element gets the same sequence of
         exact group sums and fp32 TwoSums, so the result is bitwise the same
-        at LNC=1 and LNC=2 and equals `ozaki.reference_from_digits`.
+        at LNC=1 and LNC=2 and equals `ozaki.reference_from_digits` (with
+        diag_pass 2: the pass schedule, #192, two diagonals per K stream at
+        Kp >= 4096; the `_dp1` kernels run the 0.20.0 schedule).
         Slice loads: chunks of K tiles with hardware DGE, and slices kept in
         SBUF across pairs where they fit (#182, `_oz_ld`).
         """
-        return _oz_gemm(at, b, "hwdge")
+        return _oz_gemm(at, b, "hwdge", 2)
 
     @nki.jit
     def _ozaki_gemm_auto_kernel(at, b):
         """`_ozaki_gemm_kernel` with the same loads, the DMA descriptor
         generation left to the compiler (TRNBLAS_OZAKI_GEMM_LOADS=auto)."""
-        return _oz_gemm(at, b, "auto")
+        return _oz_gemm(at, b, "auto", 2)
 
     @nki.jit
     def _ozaki_gemm_tile_kernel(at, b):
         """`_ozaki_gemm_kernel` with 0.19.1's loads: a_t and b_t once per
         (slice pair, K tile) (TRNBLAS_OZAKI_GEMM_LOADS=tile)."""
-        return _oz_gemm(at, b, "tile")
+        return _oz_gemm(at, b, "tile", 2)
+
+    # The 0.20.0 schedule (TRNBLAS_OZAKI_DIAG_PASS=1, #192): the three load
+    # variants above with every pair cut on its own at Kp >= 4096, bit for
+    # bit the 0.20.0 kernels.
+    @nki.jit
+    def _ozaki_gemm_dp1_kernel(at, b):
+        """`_ozaki_gemm_kernel` with the 0.20.0 schedule (diag_pass 1)."""
+        return _oz_gemm(at, b, "hwdge", 1)
+
+    @nki.jit
+    def _ozaki_gemm_auto_dp1_kernel(at, b):
+        """`_ozaki_gemm_auto_kernel` with the 0.20.0 schedule (diag_pass 1)."""
+        return _oz_gemm(at, b, "auto", 1)
+
+    @nki.jit
+    def _ozaki_gemm_tile_dp1_kernel(at, b):
+        """`_ozaki_gemm_tile_kernel` with the 0.20.0 schedule (diag_pass 1)."""
+        return _oz_gemm(at, b, "tile", 1)
 
     # ---------------------------------------------------------------------------
     # Device split of gemm_fp64 (#123). The fp64 operand arrives as its raw

@@ -55,6 +55,9 @@ ALLOWED = {
     "ozaki_gemm": frozenset({BF16}),  # integer slices only (#22)
     "ozaki_gemm_auto": frozenset({BF16}),  # its slice-load variants (#182)
     "ozaki_gemm_tile": frozenset({BF16}),
+    "ozaki_gemm_dp1": frozenset({BF16}),  # the 0.20.0 schedule (#192)
+    "ozaki_gemm_auto_dp1": frozenset({BF16}),
+    "ozaki_gemm_tile_dp1": frozenset({BF16}),
     # device split (#123): raw fp64 bits as int32, fp32 exponent constants
     "ozaki_emax": frozenset({torch.int32}),
     "ozaki_emax_col": frozenset({torch.int32}),

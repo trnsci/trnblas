@@ -173,6 +173,27 @@ _KERNELS = {
         lambda d: d._ozaki_gemm_tile_kernel,
         lambda: (_bf16(8, 33 * 128, 384), _bf16(8, 33 * 128, 1300)),
     ),
+    # The pass schedule (#192) is the default kernels' at KT >= 32, so the
+    # KT 33 / 66 / 71 entries above trace it. Its 0.20.0-schedule twins
+    # (TRNBLAS_OZAKI_DIAG_PASS=1) on the KT = 33 shape; the DF-SCF K launch
+    # structure at KT = 66 (one TM 2, 490-wide tile per LNC=2 program, pass
+    # chunks 2 / 2 / 4 / 8 and short last chunks); an odd slice count (the
+    # lone (0,) pass) with TM 2 + TM 1 blocks and two sub-tiles.
+    **{
+        f"ozaki_gemm{v}_dp1": (
+            lambda d, v=v: getattr(d, f"_ozaki_gemm{v}_dp1_kernel"),
+            lambda: (_bf16(8, 33 * 128, 384), _bf16(8, 33 * 128, 1300)),
+        )
+        for v in ("", "_auto", "_tile")
+    },
+    "ozaki_gemm_pass_k_a20": (
+        lambda d: d._ozaki_gemm_kernel,
+        lambda: (_bf16(8, 66 * 128, 512), _bf16(8, 66 * 128, 490)),
+    ),
+    "ozaki_gemm_pass_odd_k": (
+        lambda d: d._ozaki_gemm_kernel,
+        lambda: (_bf16(7, 40 * 128, 384), _bf16(7, 40 * 128, 700)),
+    ),
     # Device split (#123): full and partial row tiles (odd count: the LNC
     # halves share the middle one) and column tiles, k = 8 (3 chunks, no
     # rest field) and k = 3, 12 (rest fields); a single partial tile.
@@ -287,6 +308,11 @@ _LNC2 = {
     "ozaki_gemm_a_kept",
     "ozaki_gemm_auto",
     "ozaki_gemm_tile",
+    "ozaki_gemm_dp1",
+    "ozaki_gemm_auto_dp1",
+    "ozaki_gemm_tile_dp1",
+    "ozaki_gemm_pass_k_a20",
+    "ozaki_gemm_pass_odd_k",
     "ozaki_emax",
     "ozaki_emax_col",
     "ozaki_split",
@@ -455,3 +481,64 @@ def test_every_ozaki2_kernel_is_covered():
     assert kernels, "no Ozaki II kernels found"
     missing = {k for k in kernels if id(getattr(ozaki2_kernels, k)) not in covered}
     assert not missing, missing
+
+
+@pytest.mark.parametrize("dp", [1, 2])
+def test_ozaki_gemm_k_a20_trace(dp, monkeypatch):
+    """#192: the DF-SCF K launch of alkane20, (8, 42240, 512) x (8, 42240, 490),
+    traced to verified MLIR at LNC=2 under each schedule (`_ozaki_gemm_dp1_kernel`:
+    0.20.0; `_ozaki_gemm_kernel`: the pass schedule). Counted per program:
+    23,760 matmuls either way; evicted groups 396 / 394, and with TM 2 and one
+    N sub-tile 2 TwoSums per group plus 2 x 8 merging the passes' second
+    accumulators; slice DMAs per queue (a's on Sync, b's on Scalar) 756 / 2726,
+    72 / 40 slice reads of all K. Tracing it takes ~10 s under either
+    schedule (CI, NKI 0.8: 10.5 / 10.3 s to MLIR)."""
+    from collections import Counter
+
+    from trnblas import ozaki
+    from trnblas.nki import dispatch
+
+    counts: Counter = Counter()
+    real_dma, real_evict, real_mm = dispatch._oz_dma, dispatch._oz_evict, dispatch.nisa.nc_matmul
+    real_two_sum = dispatch._oz_two_sum
+
+    def dma(src, s, k0, c, x0, w, eng, mode):
+        counts[("dma", str(eng))] += 1
+        counts[("tiles", str(eng))] += c
+        return real_dma(src, s, k0, c, x0, w, eng, mode)
+
+    def evict(*a):
+        counts["evict"] += 1
+        return real_evict(*a)
+
+    def mm(*a, **k):
+        counts["matmul"] += 1
+        return real_mm(*a, **k)
+
+    def two_sum(*a):
+        counts["two_sum"] += 1
+        return real_two_sum(*a)
+
+    monkeypatch.setattr(dispatch, "_oz_dma", dma)
+    monkeypatch.setattr(dispatch, "_oz_evict", evict)
+    monkeypatch.setattr(dispatch.nisa, "nc_matmul", mm)
+    monkeypatch.setattr(dispatch, "_oz_two_sum", two_sum)
+    kernel = dispatch._ozaki_gemm_kernel if dp == 2 else dispatch._ozaki_gemm_dp1_kernel
+    result = source_to_mlir(
+        kernel,
+        _bf16(8, 42240, 512),
+        _bf16(8, 42240, 490),
+        target="trn2",
+        lnc=2,
+        frontend=FrontendKind.TRACER,
+    )
+    result.verify()
+    dmas = sorted(v for key, v in counts.items() if key[0] == "dma")
+    tiles = sorted(v for key, v in counts.items() if key[0] == "tiles")
+    n_prog = 2
+    per_queue, evictions = {1: (756, 396), 2: (2726, 394)}[dp]
+    assert dmas == [n_prog * per_queue] * 2
+    assert tiles == [n_prog * 330 * {1: 36, 2: 20}[dp]] * 2  # K tiles per slice read
+    assert counts["evict"] == n_prog * evictions == n_prog * ozaki.n_groups(8, 330, dp)
+    assert counts["two_sum"] == n_prog * 2 * (evictions + {1: 0, 2: 8}[dp])
+    assert counts["matmul"] == n_prog * 23760

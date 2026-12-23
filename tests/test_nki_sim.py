@@ -190,7 +190,10 @@ class TestOzakiSimulator:
             (1, 5, 1, 1),
         ],
     )
-    def test_matches_reference_bitwise(self, M, K, N, k):
+    @pytest.mark.parametrize("dp", [2, 1])
+    def test_matches_reference_bitwise(self, M, K, N, k, dp):
+        """`_ozaki_gemm_kernel` (the pass schedule, #192) and its `_dp1` twin
+        (the 0.20.0 schedule) each equal the reference of their schedule."""
         import numpy as np
 
         from trnblas import ozaki
@@ -201,44 +204,55 @@ class TestOzakiSimulator:
         B = torch.randn(K, N, generator=g, dtype=torch.float64)
         da, db = ozaki.split_a(A, k), ozaki.split_b(B, k)
         at, bt = ozaki.kmajor(da.d, da.kmajor), ozaki.kmajor(db.d, db.kmajor)
-        got = dispatch._simulate_bf16(dispatch._ozaki_gemm_kernel, at, bt).numpy()
-        ref = ozaki.reference_from_digits(at, bt)
+        kernel = dispatch._ozaki_gemm_kernel if dp == 2 else dispatch._ozaki_gemm_dp1_kernel
+        got = dispatch._simulate_bf16(kernel, at, bt).numpy()
+        ref = ozaki.reference_from_digits(at, bt, dp)
         assert np.array_equal(got.view(np.int32), ref.view(np.int32))
 
     # Slice-load variants (#182): (M, K, N, k), the 0.19.1 loads (per pair
-    # and K tile) and the chunked / kept loads at LNC=1. Both slices kept
-    # (KT = 3, 8 with a in two N tiles); a kept and b streamed (KT = 8,
-    # W = 1024); streamed in 16-tile chunks plus a 1-tile remainder (KT = 33,
-    # TM = 2); a kept at long K (k = 2, KT = 70, the LNC=2 column split);
-    # an odd M-tile count with N sub-tiles 512 + 458 in 8-tile chunks.
+    # and K tile) and the chunked / kept loads at LNC=1, under the 0.20.0
+    # schedule and the pass schedule (#192). Both slices kept (KT = 3, 8
+    # with a in two N tiles); a kept and b streamed (KT = 8, W = 1024);
+    # streamed in 16-tile chunks plus a 1-tile remainder (KT = 33, TM = 2);
+    # a kept at long K (k = 2, KT = 70, the LNC=2 column split); an odd
+    # M-tile count with N sub-tiles 512 + 458 in 8-tile chunks. Below 32 K
+    # tiles the two schedules are one; above, the pass schedule streams each
+    # slice once per pass, in 24 KiB chunks of all the pass's slices: fewer
+    # bytes in more, smaller DMAs (120 for 72, 162 for 122), and where a is
+    # kept 2 slices of b share 24 KiB chunks (20 DMAs for 17, with a third
+    # fewer bytes).
     _LOAD_CASES = [
-        ((130, 300, 241, 3), 36, 6),
-        ((128, 512, 2048, 8), 576, 24),
-        ((256, 1024, 1024, 8), 576, 44),
-        ((512, 33 * 128, 490, 3), 792, 72),
-        ((128, 70 * 128, 520, 2), 420, 17),
-        ((640, 64 * 128, 970, 2), 1152, 122),
+        ((130, 300, 241, 3), 36, 6, 6),
+        ((128, 512, 2048, 8), 576, 24, 24),
+        ((256, 1024, 1024, 8), 576, 44, 44),
+        ((512, 33 * 128, 490, 3), 792, 72, 120),
+        ((128, 70 * 128, 520, 2), 420, 17, 20),
+        ((640, 64 * 128, 970, 2), 1152, 122, 162),
     ]
 
+    @pytest.mark.parametrize("dp", ["1", "2"])
     @pytest.mark.parametrize("lnc", ["1", "2"])
     @pytest.mark.parametrize("case", _LOAD_CASES, ids=lambda c: "x".join(map(str, c[0])))
-    def test_load_variants_bitwise(self, case, lnc, monkeypatch):
+    def test_load_variants_bitwise(self, case, lnc, dp, monkeypatch):
         """Every slice-load variant of the Ozaki kernel (#182) equals the
         host reference bit for bit, and the 0.19.1 loads ("tile") at both
-        LNC settings; at LNC=1 the loads are the counted ones."""
+        LNC settings, in both schedules (TRNBLAS_OZAKI_DIAG_PASS, #192); at
+        LNC=1 the loads are the counted ones."""
         import numpy as np
 
         from trnblas import ozaki
         from trnblas.nki import dispatch
 
-        (M, K, N, k), n_tile, n_new = case
+        (M, K, N, k), n_tile, *n_new = case
+        n_new = n_new[int(dp) - 1]
         monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+        monkeypatch.setenv(ozaki.DIAG_PASS_ENV, dp)
         g = torch.Generator().manual_seed(M + K + N)
         A = torch.randn(M, K, generator=g, dtype=torch.float64)
         B = torch.randn(K, N, generator=g, dtype=torch.float64)
         da, db = ozaki.split_a(A, k), ozaki.split_b(B, k)
         at, bt = ozaki.kmajor(da.d, da.kmajor), ozaki.kmajor(db.d, db.kmajor)
-        ref = ozaki.reference_from_digits(at, bt).view(np.int32)
+        ref = ozaki.reference_from_digits(at, bt, int(dp)).view(np.int32)
         loads = {"tile": 0, "chunk": 0}
         mm, dma = dispatch._oz_mm, dispatch._oz_dma
 
@@ -337,6 +351,191 @@ class TestOzakiSimulator:
         assert torch.equal(C.view(torch.int64), ref.view(torch.int64))
         assert C[3, 8].isinf()
         assert calls == [(2, 256, 4096)] * 6 + [(2, 256, 1)]  # 6 * 4096 + 1: tail of 1 col, rt = 2
+
+
+# Test-only kernels: one M block of TM = 4 row tiles (`_oz_gemm` uses TM 1
+# and 2), to reach the PSUM rule of the pass schedule (#192) at both of its
+# outcomes: one sub-tile, 2 x 4 x 1 = 8 banks (loads shared); two sub-tiles,
+# 16 banks (the same groups one at a time).
+try:
+    import nki as _nki
+    import nki.language as _nl
+
+    from trnblas.nki import dispatch as _dispatch
+except ImportError:  # pragma: no cover - no nki on this host
+    _nki = None
+
+if _nki is not None and _dispatch.HAS_NKI:
+
+    @_nki.jit
+    def _oz_tm4_kernel(at, b):
+        out = _nl.ndarray((2, at.shape[2], b.shape[2]), dtype=_nl.float32, buffer=_nl.shared_hbm)
+        _dispatch._oz_mblock(at, b, out, 0, 4, 0, b.shape[2], "hwdge", 2)
+        return out
+
+    @_nki.jit
+    def _oz_tm4_dp1_kernel(at, b):
+        out = _nl.ndarray((2, at.shape[2], b.shape[2]), dtype=_nl.float32, buffer=_nl.shared_hbm)
+        _dispatch._oz_mblock(at, b, out, 0, 4, 0, b.shape[2], "hwdge", 1)
+        return out
+
+
+class TestOzakiDiagPassSim:
+    """The pass schedule (#192): two diagonals per K stream at KT >= 32, each
+    into its own (hi, lo) of the pass. The kernel equals
+    `ozaki.reference_from_digits` under each schedule, at LNC=1 and LNC=2,
+    for every tiling and load plan, including the PSUM fallback."""
+
+    @staticmethod
+    def _digits(M, K, N, k, seed=0):
+        from trnblas import ozaki
+
+        g = torch.Generator().manual_seed(seed + M + K + N + k)
+        A = torch.randn(M, K, generator=g, dtype=torch.float64)
+        B = torch.randn(K, N, generator=g, dtype=torch.float64)
+        da, db = ozaki.split_a(A, k), ozaki.split_b(B, k)
+        return ozaki.kmajor(da.d, da.kmajor), ozaki.kmajor(db.d, db.kmajor)
+
+    # (M, K, N, k): k = 8 at KT = 33 (a 1-tile remainder group in every
+    # pass; TM 2 and one sub-tile, the column split at LNC=2); odd k = 7
+    # (the lone (0,) pass) at KT = 40, TM 2 + TM 1 blocks, sub-tiles
+    # 512 + 188; k = 1 at KT = 32 exactly; k = 5 at KT = 35 with a kept and
+    # b in 2-slice chunks (one N super-tile and a 276 tail); and KT < 32,
+    # where both schedules are the 0.20.0 one.
+    _CASES = [
+        (256, 33 * 128, 490, 8),
+        (384, 40 * 128, 700, 7),
+        (128, 32 * 128, 64, 1),
+        (128, 35 * 128, 1300, 5),
+        (130, 300, 241, 3),
+    ]
+
+    @pytest.mark.parametrize("lnc", ["1", "2"])
+    @pytest.mark.parametrize("case", _CASES, ids=lambda c: "x".join(map(str, c)))
+    def test_both_schedules_bitwise(self, case, lnc, monkeypatch):
+        import numpy as np
+
+        from trnblas import ozaki
+        from trnblas.nki import dispatch
+
+        M, K, N, k = case
+        monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+        at, bt = self._digits(M, K, N, k)
+        refs = {}
+        for dp in (1, 2):
+            refs[dp] = ozaki.reference_from_digits(at, bt, dp).view(np.int32)
+            for loads in ("hwdge", "tile"):
+                monkeypatch.setenv("TRNBLAS_OZAKI_GEMM_LOADS", loads)
+                monkeypatch.setenv(ozaki.DIAG_PASS_ENV, str(dp))
+                kernel, _ = dispatch._oz_gemm_loads()
+                got = dispatch._simulate_bf16(kernel, at, bt).numpy().view(np.int32)
+                assert np.array_equal(got, refs[dp]), (dp, loads)
+        # the schedules differ from 32 K tiles on (for k = 1 they are one)
+        assert np.array_equal(refs[1], refs[2]) == (at.shape[1] // 128 < 32 or k == 1)
+
+    def test_k_a20_launch_structure(self, monkeypatch):
+        """The DF-SCF K launch per LNC=2 program (one TM 2 tile, 490 wide,
+        `_oz_pass_chunk` 2 / 2 / 4 / 8 K tiles for the passes D = 7, 5, 3,
+        1) at KT = 66, so the D = 3 and D = 1 passes end on a short chunk:
+        both schedules bitwise, and the DMAs counted per queue."""
+        import numpy as np
+
+        from trnblas import ozaki
+        from trnblas.nki import dispatch
+
+        monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
+        monkeypatch.setenv("TRNBLAS_OZAKI_GEMM_LOADS", "hwdge")
+        at, bt = self._digits(490, 66 * 128, 490, 8)
+        bt = bt[:, :, :490].contiguous()  # the launch's B block: N columns (`ozaki.plan`)
+        assert tuple(at.shape) == (8, 66 * 128, 512) and tuple(bt.shape) == (8, 66 * 128, 490)
+        dmas: list = []
+        real = dispatch._oz_dma
+
+        def count(src, s, k0, c, x0, w, eng, mode):
+            dmas.append(eng)
+            return real(src, s, k0, c, x0, w, eng, mode)
+
+        monkeypatch.setattr(dispatch, "_oz_dma", count)
+        per_queue = {}
+        for dp in (1, 2):
+            dmas.clear()
+            monkeypatch.setenv(ozaki.DIAG_PASS_ENV, str(dp))
+            kernel, _ = dispatch._oz_gemm_loads()
+            got = dispatch._simulate_bf16(kernel, at, bt).numpy().view(np.int32)
+            assert np.array_equal(got, ozaki.reference_from_digits(at, bt, dp).view(np.int32))
+            per_queue[dp] = len(dmas) // 4  # 2 programs x 2 queues, equal shares
+            assert len(dmas) == 4 * per_queue[dp]
+        # per program and queue. 0.20.0: 36 pairs x (two 32-tile groups in
+        # 16-tile chunks + a 2-tile remainder) = 180. Passes: chunks of the
+        # D + 1 slices, ceil(66 / C) x (D + 1) for D = 7, 5, 3, 1 = 548.
+        assert per_queue == {1: 36 * 5, 2: 33 * 8 + 33 * 6 + 17 * 4 + 9 * 2}
+
+    @pytest.mark.parametrize("case", [(256, 33 * 128, 490, 8), (384, 40 * 128, 700, 7)])
+    def test_psum_fallback_same_bits(self, case, monkeypatch):
+        """Without PSUM room for one open group per diagonal the tile computes
+        the same groups in the same order, each pair loaded on its own: the
+        same bits as the shared loads, and the reference. The fallback reads
+        each pair's slices on its own, so it loads more K tiles of slices
+        (the shared pass reads A_0..A_D and B_0..B_D once)."""
+        import numpy as np
+
+        from trnblas import ozaki
+        from trnblas.nki import dispatch
+
+        monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "1")
+        at, bt = self._digits(*case)
+        ref = ozaki.reference_from_digits(at, bt, 2).view(np.int32)
+        dmas: list = []
+        real = dispatch._oz_dma
+
+        def count(src, s, k0, c, x0, w, eng, mode):
+            dmas.append(c)  # K tiles of one slice in this DMA
+            return real(src, s, k0, c, x0, w, eng, mode)
+
+        monkeypatch.setattr(dispatch, "_oz_dma", count)
+        got = {}
+        for banks in (8, 1):  # 1: not even TM 1 x one sub-tile shares
+            dmas.clear()
+            monkeypatch.setattr(dispatch, "_OZ_PSUM_BANKS", banks)
+            assert dispatch._oz_pass_shared(1, 1, "hwdge") == (banks == 8)
+            out = dispatch._simulate_bf16(dispatch._ozaki_gemm_kernel, at, bt).numpy()
+            got[banks] = (out.view(np.int32), sum(dmas))
+        assert np.array_equal(got[8][0], ref) and np.array_equal(got[1][0], ref)
+        assert got[1][1] > got[8][1]  # the fallback really ran: no shared loads
+
+    @pytest.mark.parametrize("N", [490, 700], ids=["8banks", "16banks"])
+    def test_tm4_tile(self, N):
+        """One M block of 4 row tiles: 8 PSUM banks for two open groups with
+        one sub-tile (loads shared), 16 with two (the fallback)."""
+        import numpy as np
+
+        from trnblas import ozaki
+        from trnblas.nki import dispatch
+
+        assert dispatch._oz_pass_shared(4, 1, "hwdge") and not dispatch._oz_pass_shared(
+            4, 2, "hwdge"
+        )
+        at, bt = self._digits(512, 34 * 128, N, 8)
+        for kernel, dp in ((_oz_tm4_kernel, 2), (_oz_tm4_dp1_kernel, 1)):
+            got = dispatch._simulate_bf16(kernel, at, bt).numpy()
+            ref = ozaki.reference_from_digits(at, bt, dp)
+            assert np.array_equal(got.view(np.int32), ref.view(np.int32)), dp
+
+    @pytest.mark.parametrize("dp", ["1", "2"])
+    def test_gemm_fp64_end_to_end(self, dp, monkeypatch):
+        """gemm_fp64 through the simulator under TRNBLAS_OZAKI_DIAG_PASS: the
+        host reference of the same schedule, at K = 4300 (34 K tiles)."""
+        from trnblas import gemm_fp64, ozaki
+
+        monkeypatch.setenv(ozaki.DIAG_PASS_ENV, dp)
+        g = torch.Generator().manual_seed(4300)
+        A = torch.randn(150, 4300, generator=g, dtype=torch.float64)
+        B = torch.randn(4300, 90, generator=g, dtype=torch.float64)
+        C = gemm_fp64(A, B, slices=8)
+        assert torch.equal(C, ozaki.reference_gemm(A, B, 8, diag_pass=int(dp)))
+        assert not torch.equal(C, ozaki.reference_gemm(A, B, 8, diag_pass=3 - int(dp)))
+        err = ((C - A @ B).abs() / (A.abs() @ B.abs())).max().item()
+        assert err < 2e-15
 
 
 class TestOzakiDeviceSplitSim:

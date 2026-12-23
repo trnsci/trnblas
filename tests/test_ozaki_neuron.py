@@ -159,6 +159,70 @@ def test_lnc_digest(require_nki):
         assert other.read_text() == digest
 
 
+# ── the pass schedule (#192) at the DF-SCF K calls ───────────────────────────
+
+# K = Ym^T Ym (#173), (K, N) of Ym: alkane20 is one launch (8, 42240, 512) x
+# (8, 42240, 490), alkane40 (8, 21376, 1024) x (8, 21376, 970).
+K_CALLS = {"a20": (42120, 490), "a40": (21252, 970)}
+
+
+@pytest.mark.parametrize("dp", ["2", "1"])
+@pytest.mark.parametrize("case", sorted(K_CALLS))
+def test_diag_pass_k_call_bitwise(require_nki, monkeypatch, case, dp):
+    """#192 acceptance: the K call under TRNBLAS_OZAKI_DIAG_PASS=dp. gemm_fp64
+    is bitwise `reference_gemm` of that schedule and fp64-class accurate; the
+    kernel's (hi, lo) equals `reference_from_digits` of that schedule and not
+    the other's. Run the module at LNC=2 and LNC=1 with a fresh
+    TRNBLAS_LNC_DIGEST_DIR: the second run compares the digests with the
+    first's (LNC=1 and LNC=2 bitwise equal)."""
+    K, N = K_CALLS[case]
+    dpi = int(dp)
+    monkeypatch.setenv(ozaki.DIAG_PASS_ENV, dp)
+    Ym = torch.from_numpy(np.random.default_rng(192).standard_normal((K, N)))
+    A, B = Ym.mT, Ym  # one split (#184)
+    C = trnblas.gemm_fp64(A, B)
+    assert torch.equal(
+        C.view(torch.int64), ozaki.reference_gemm(A, B, 8, diag_pass=dpi).view(torch.int64)
+    )
+    # Gram diagonals (no cancellation, K ~ 4e4): the double-fp32 (hi, lo)
+    # sets the error, near 2^-48 = 3.6e-15: ~3.8e-15 of |A||B| for 0.20.0's
+    # schedule and ~2.3e-15 for the pass schedule at a20
+    err = max_cw(C, A, B)
+    assert err <= 5e-15, err
+    da, db = ozaki.split_a(A, 8), ozaki.split_b(B, 8)
+    blk = ((0, da.xp), (0, da.kp), (0, N))
+    hilo = D._ozaki_launcher(diag_pass=dpi)(da, db, *blk)
+    at, bt = ozaki.host_blocks(da, db, *blk)
+    bits = hilo.numpy().view(np.int32)
+    for d in (1, 2):
+        assert np.array_equal(bits, ozaki.reference_from_digits(at, bt, d).view(np.int32)) == (
+            d == dpi
+        )
+    _digest_check(f"ozaki_k_{case}_dp{dp}", hashlib.sha256(hilo.numpy().tobytes()).hexdigest())
+    _digest_check(f"ozaki_k_{case}_dp{dp}_gemm", hashlib.sha256(C.numpy().tobytes()).hexdigest())
+
+
+def test_diag_pass_k_a20_time(require_nki):
+    """The #192 timing harness (`scripts/probe_ozaki_diag_pass.py`) at the
+    alkane20 K call: kernel and gemm_fp64 medians per schedule (printed; the
+    full matrix is the script). The gate is bits; the times are for the record."""
+    import argparse
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "probe_ozaki_diag_pass.py"
+    spec = importlib.util.spec_from_file_location("probe_ozaki_diag_pass", path)
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    args = argparse.Namespace(slices=8, reps=3, arms="2:hwdge,1:hwdge", reference=True, e2e=True)
+    rec = probe.run_case("a20", *probe.CASES["a20"], args, D, ozaki)
+    print(
+        "\n#192 K a20:",
+        {k: (v["kernel_ms"], v["e2e_ms"]) for k, v in rec.get("per_arm", {}).items()},
+    )
+    assert rec["ok"], rec
+    assert rec["schedules_differ"] and rec["groups"] == {"1": 396, "2": 394}
+
+
 def _digest_check(name: str, digest: str) -> None:
     out = os.environ.get("TRNBLAS_LNC_DIGEST_DIR")
     if not out:

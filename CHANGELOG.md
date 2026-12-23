@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `gemm_fp64` (Ozaki I) runs two diagonals per pass over K from K = 4096 on
+  (#192). This is the new default schedule. **The bits change against
+  0.20.0 for K ≥ 4096** (32 K tiles of the padded K). Accuracy stays
+  fp64-class, LNC=1 and LNC=2 stay bitwise equal, and K < 4096 is
+  unchanged. `TRNBLAS_OZAKI_DIAG_PASS=1` restores the 0.20.0 schedule bit
+  for bit.
+  - **The case.** The DF-SCF K call at alkane20 (490 × 42120 × 490, 8
+    slices) is bound by slice-load DMA in the window-12 capture. Each of
+    the 36 slice pairs streamed its own A and B slices, so there were 72
+    slice reads for 16 distinct slices.
+  - **The schedule** (`ozaki.schedule`, `ozaki.fold_passes`,
+    `ozaki.pass_schedule`):
+    - The diagonals run in passes (k−1, k−2), (k−3, k−4), …, and (0)
+      alone for odd k.
+    - A group of diagonal d holds the same 32 // (d + 1) K tiles of all
+      d + 1 of its pairs, which is at most 4096 terms and so still exact.
+    - One streamed chunk of A_0..A_d and B_0..B_d therefore feeds every
+      pair of both diagonals. That is 40 slice reads instead of 72, and
+      394 groups instead of 396 at the alkane20 K call.
+    - The first diagonal of a pass folds into (hi, lo). The second folds
+      into a (hi, lo) pair of its own, which then folds into the first, hi
+      then lo: 8 more TwoSums per output tile at k = 8.
+    - Each diagonal's groups fold in K order. So the bits depend on
+      (slices, K tiles) and the setting only, never on the tiling, the
+      loads or the LNC split.
+  - **Accuracy.** Folding both diagonals into one (hi, lo) pair, in the
+    order the stream completes their groups, cost 2–3.5× the 0.20.0
+    error on long-K data without cancellation. With the second pair, the
+    error is at or below 0.20.0's. For the alkane20 K Gram it is 2.3e-15
+    against 3.8e-15 of |A||B|, near the double-fp32 floor 2^-48 = 3.6e-15.
+    On normal data, where cancellation keeps the sums small, the error
+    stays at 1.5e-16 against 1.9e-16 (200 × 9000 × 200).
+  - **Loads**, per LNC=2 program of the alkane20 K call, counted from the
+    kernel:
+    - slice bytes go from 2.27 to 1.26 GB;
+    - slice DMAs go from 756 to 2726 per queue (A on Sync, B on Scalar),
+      because the chunks are smaller (below);
+    - matmuls are unchanged at 23,760.
+    - At alkane40 (K = 21252, N = 970): 3.77 → 2.10 GB, in 1512 → 5516
+      DMAs per queue.
+  - **SBUF and PSUM.**
+    - A pass chunk of A_0..A_d and B_0..B_d takes 24 KiB per partition
+      (`dispatch._OZ_PASS_BYTES = _OZ_CHUNK_BYTES`), the per-pair budget:
+      2 / 2 / 4 / 8 K tiles at d = 7 / 5 / 3 / 1 for the alkane20 tile
+      (23.3 KiB at d = 7).
+    - **Why 24 KiB.** Chunks of 24 KiB double-buffer, so the loads run
+      under the matmuls. Larger chunks did not. The first version let a
+      pass chunk take the unused 96 KiB keep budget too (120 KiB; 8 K tiles
+      and 93.3 KiB at d = 7). On Trn2 (window 13) the compiler did not
+      double-buffer those chunks: each chunk's loads waited for the previous
+      chunk's matmuls. The K call read 44 % fewer bytes and was not faster:
+      7.26 against 7.24 ms at alkane20, and 13.64 against 12.64 ms at
+      alkane40. 48 and 12 KiB were slower than 24 KiB.
+    - The second (hi, lo) pair takes 8 · TM · W bytes per partition
+      (7.7 KiB at TM 2, W 490).
+    - A shared pass holds one open PSUM group per diagonal
+      (2 · TM · sub-tiles banks of 8). A tile without that room, or with
+      `TRNBLAS_OZAKI_GEMM_LOADS=tile`, computes the same groups one at a
+      time, with the same bits.
+  - **The setting.** `TRNBLAS_OZAKI_DIAG_PASS` (`2` default, `1`) is read
+    at each call, by the kernel route and by the host reference
+    (`reference_from_digits`, `reference_gemm`, with a `diag_pass`
+    argument). Each value has its own traced kernels and native ops, so
+    the trace cache cannot mix them up: `ozaki_gemm[_auto|_tile]` for 2,
+    `ozaki_gemm[_auto|_tile]_dp1` for 1.
+  - **Device result** (Trn2, SDK 2.34, window 13, whole chip; #193).
+    - The bits equal each setting's reference at LNC=1 and LNC=2, and
+      `=1` gives 0.20.0's bits at the DF-SCF shapes.
+    - K kernel (neuron-bench, LNC=2) at 24 KiB pass chunks: alkane20
+      5.05 against 7.24 ms (−30 %), alkane40 10.79 against 12.64 ms (−15 %).
+    - `gemm_fp64` K call end to end: −8 % at alkane20 and −5 % at alkane40.
+      The Y calls (KT < 32) are unchanged.
+    - Checks: `tests/test_ozaki_neuron.py` (`test_diag_pass_*`) and
+      `scripts/probe_ozaki_diag_pass.py`.
+
 ## [0.20.0] — 2026-12-20
 
 ### Changed
