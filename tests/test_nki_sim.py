@@ -217,16 +217,17 @@ class TestOzakiSimulator:
     # a kept at long K (k = 2, KT = 70, the LNC=2 column split); an odd
     # M-tile count with N sub-tiles 512 + 458 in 8-tile chunks. Below 32 K
     # tiles the two schedules are one; above, the pass schedule streams each
-    # slice once per pass (44 for 72, 66 for 122 DMAs) except where a is
-    # kept: then 2 slices of b share 24 KiB chunks (20 DMAs for 17, with a
-    # third fewer bytes).
+    # slice once per pass, in 24 KiB chunks of all the pass's slices: fewer
+    # bytes in more, smaller DMAs (120 for 72, 162 for 122), and where a is
+    # kept 2 slices of b share 24 KiB chunks (20 DMAs for 17, with a third
+    # fewer bytes).
     _LOAD_CASES = [
         ((130, 300, 241, 3), 36, 6, 6),
         ((128, 512, 2048, 8), 576, 24, 24),
         ((256, 1024, 1024, 8), 576, 44, 44),
-        ((512, 33 * 128, 490, 3), 792, 72, 44),
+        ((512, 33 * 128, 490, 3), 792, 72, 120),
         ((128, 70 * 128, 520, 2), 420, 17, 20),
-        ((640, 64 * 128, 970, 2), 1152, 122, 66),
+        ((640, 64 * 128, 970, 2), 1152, 122, 162),
     ]
 
     @pytest.mark.parametrize("dp", ["1", "2"])
@@ -473,7 +474,9 @@ class TestOzakiDiagPassSim:
     def test_psum_fallback_same_bits(self, case, monkeypatch):
         """Without PSUM room for one open group per diagonal the tile computes
         the same groups in the same order, each pair loaded on its own: the
-        same bits as the shared loads, and the reference."""
+        same bits as the shared loads, and the reference. The fallback reads
+        each pair's slices on its own, so it loads more K tiles of slices
+        (the shared pass reads A_0..A_D and B_0..B_D once)."""
         import numpy as np
 
         from trnblas import ozaki
@@ -485,9 +488,9 @@ class TestOzakiDiagPassSim:
         dmas: list = []
         real = dispatch._oz_dma
 
-        def count(*a):
-            dmas.append(1)
-            return real(*a)
+        def count(src, s, k0, c, x0, w, eng, mode):
+            dmas.append(c)  # K tiles of one slice in this DMA
+            return real(src, s, k0, c, x0, w, eng, mode)
 
         monkeypatch.setattr(dispatch, "_oz_dma", count)
         got = {}
@@ -496,7 +499,7 @@ class TestOzakiDiagPassSim:
             monkeypatch.setattr(dispatch, "_OZ_PSUM_BANKS", banks)
             assert dispatch._oz_pass_shared(1, 1, "hwdge") == (banks == 8)
             out = dispatch._simulate_bf16(dispatch._ozaki_gemm_kernel, at, bt).numpy()
-            got[banks] = (out.view(np.int32), len(dmas))
+            got[banks] = (out.view(np.int32), sum(dmas))
         assert np.array_equal(got[8][0], ref) and np.array_equal(got[1][0], ref)
         assert got[1][1] > got[8][1]  # the fallback really ran: no shared loads
 
