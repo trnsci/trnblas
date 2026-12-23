@@ -434,9 +434,9 @@ class TestOzakiDiagPassSim:
 
     def test_k_a20_launch_structure(self, monkeypatch):
         """The DF-SCF K launch per LNC=2 program (one TM 2 tile, 490 wide,
-        `_oz_pass_chunk` 8 / 8 / 16 / 32 K tiles for the passes D = 7, 5, 3,
-        1) at KT = 66, so every pass has a short last chunk: both schedules
-        bitwise, and the DMAs counted per queue."""
+        `_oz_pass_chunk` 2 / 2 / 4 / 8 K tiles for the passes D = 7, 5, 3,
+        1) at KT = 66, so the D = 3 and D = 1 passes end on a short chunk:
+        both schedules bitwise, and the DMAs counted per queue."""
         import numpy as np
 
         from trnblas import ozaki
@@ -466,8 +466,8 @@ class TestOzakiDiagPassSim:
             assert len(dmas) == 4 * per_queue[dp]
         # per program and queue. 0.20.0: 36 pairs x (two 32-tile groups in
         # 16-tile chunks + a 2-tile remainder) = 180. Passes: chunks of the
-        # D + 1 slices, ceil(66 / C) x (D + 1) for D = 7, 5, 3, 1 = 152.
-        assert per_queue == {1: 36 * 5, 2: 9 * 8 + 9 * 6 + 5 * 4 + 3 * 2}
+        # D + 1 slices, ceil(66 / C) x (D + 1) for D = 7, 5, 3, 1 = 548.
+        assert per_queue == {1: 36 * 5, 2: 33 * 8 + 33 * 6 + 17 * 4 + 9 * 2}
 
     @pytest.mark.parametrize("case", [(256, 33 * 128, 490, 8), (384, 40 * 128, 700, 7)])
     def test_psum_fallback_same_bits(self, case, monkeypatch):

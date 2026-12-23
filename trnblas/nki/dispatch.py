@@ -3576,14 +3576,20 @@ _OZ_KEEP_BYTES = 96 * 1024  # per partition: slices kept for a whole tile
 # KT >= 32 the kernel streams K once per pass of two diagonals (d, d - 1), in
 # chunks of A_0..A_d and B_0..B_d that feed both diagonals' pairs: 40 slice
 # reads per output tile at k = 8, against 72 with one stream per pair.
-# - SBUF. At that K nothing is kept for k = 8 (`_oz_keep`), so the keep
-#   budget is unused and a pass chunk may take _OZ_PASS_BYTES, the 120 KiB
-#   per partition of slices that the kept + streamed plan already assumes:
-#   (d + 1) (256 TM + 2 W) bytes per K tile, so 8 K tiles at d = 7 for the
-#   DF-SCF K call (TM 2, W 490: 93.3 KiB). With slices kept, a pass chunk
-#   stays within _OZ_CHUNK_BYTES. The pass's second diagonal folds into a
-#   (hi2, lo2) of its own (`ozaki.fold_passes`), 8 TM W bytes beside the
-#   tile's (hi, lo): 7.7 KiB at TM 2, W 490, 16 KiB at most (TM 2, W 1024).
+# - SBUF. A pass chunk takes _OZ_PASS_BYTES = _OZ_CHUNK_BYTES (24 KiB per
+#   partition), the same budget as a per-pair chunk: (d + 1) (256 TM + 2 W)
+#   bytes per K tile, so 2 / 2 / 4 / 8 K tiles at d = 7 / 5 / 3 / 1 for the
+#   DF-SCF K call (TM 2, W 490: 23.3 KiB at d = 7). The device decided this
+#   (trnblas#193, Trn2 window 13): chunks that took the unused keep budget too
+#   (120 KiB, 8 K tiles and 93.3 KiB at d = 7) were not double-buffered, so
+#   each chunk's loads waited for the previous chunk's matmuls; the K call
+#   read 44 % fewer slice bytes and was not faster than 0.20.0 (alkane20 7.26
+#   against 7.24 ms, alkane40 13.64 against 12.64). At 24 KiB the loads run
+#   under the matmuls again (Tensor busy 98 % of the span at alkane20):
+#   5.05 and 10.79 ms, -30 % and -15 %. 48 and 12 KiB were slower than 24.
+#   The pass's second diagonal folds into a (hi2, lo2) of its own
+#   (`ozaki.fold_passes`), 8 TM W bytes beside the tile's (hi, lo): 7.7 KiB
+#   at TM 2, W 490, 16 KiB at most (TM 2, W 1024).
 # - PSUM. The shared walk keeps one open group per diagonal, 2 TM NS banks
 #   of the _OZ_PSUM_BANKS: 4 at TM 2 with one sub-tile (the other 4 hold each
 #   diagonal's next group while the last one is evicted), all 8 at TM 2 with
@@ -3592,7 +3598,7 @@ _OZ_KEEP_BYTES = 96 * 1024  # per partition: slices kept for a whole tile
 #   streamed on its own. Loads never change the bits: every group sum is an
 #   exact integer, and each diagonal's groups fold in K order into its own
 #   (hi, lo) of the pass (`ozaki.fold_passes`), whatever the interleaving.
-_OZ_PASS_BYTES = _OZ_CHUNK_BYTES + _OZ_KEEP_BYTES
+_OZ_PASS_BYTES = _OZ_CHUNK_BYTES  # 24 KiB: double-buffered on device (see above)
 _OZ_PSUM_BANKS = 8  # 2 KiB per partition each: one (128, <= 512) fp32 tile
 
 
@@ -3617,7 +3623,7 @@ def _oz_pass_chunk(D, TM, W, keep_a, keep_b):
     """K tiles per chunk of a pass whose larger diagonal is D: A_0..A_D
     (unless a's slices are kept) and B_0..B_D (unless b's are kept)."""
     per = (D + 1) * ((0 if keep_a else 256 * TM) + (0 if keep_b else 2 * W))
-    return _oz_chunk(per, _OZ_CHUNK_BYTES if keep_a or keep_b else _OZ_PASS_BYTES)
+    return _oz_chunk(per, _OZ_PASS_BYTES)
 
 
 def _oz_pass_shared(TM, NS, mode):

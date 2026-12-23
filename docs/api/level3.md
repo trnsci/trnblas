@@ -73,9 +73,11 @@ How it works:
    diagonal d holds the same 32 // (d + 1) K tiles of all d + 1 of its
    pairs, so one streamed chunk of A_0..A_d and B_0..B_d serves every pair of
    both diagonals: 40 slice reads per output tile at k = 8 instead of 72,
-   and 394 groups instead of 396 at K ≈ 42000. With nothing kept in SBUF a
-   pass chunk may use the keep budget too (8 K tiles at d = 7 for a 256 ×
-   490 tile). `TRNBLAS_OZAKI_DIAG_PASS` selects the schedule, read at each
+   and 394 groups instead of 396 at K ≈ 42000. A pass chunk takes the same
+   24 KiB per partition as a per-pair chunk (2 K tiles at d = 7 for a 256 ×
+   490 tile), small enough that the compiler double-buffers it under the
+   matmuls; 120 KiB chunks were not double-buffered on Trn2 and lost the
+   gain. `TRNBLAS_OZAKI_DIAG_PASS` selects the schedule, read at each
    call by the kernel route and the host reference alike:
    - `2` (default): the pass schedule above;
    - `1`: the 0.20.0 schedule (each pair cut on its own into 32-tile groups),

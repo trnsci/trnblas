@@ -1553,23 +1553,28 @@ def test_slice_load_plan_at_the_scf_shapes():
 def test_pass_load_plan_at_the_scf_shapes():
     """The pass schedule's load plan (#192, `_oz_pass_chunk`, `_oz_pass_shared`)
     at the K calls, per LNC=2 program: K tiles per chunk of A_0..A_D and
-    B_0..B_D for the passes D = 7, 5, 3, 1. Nothing is kept there, so a chunk
-    may use the keep budget too (_OZ_PASS_BYTES, 120 KiB per partition)."""
+    B_0..B_D for the passes D = 7, 5, 3, 1. A pass chunk takes the per-pair
+    budget, 24 KiB per partition (_OZ_PASS_BYTES = _OZ_CHUNK_BYTES): on Trn2
+    (#193, window 13) 24 KiB chunks double-buffer, while 120 KiB ones (the keep
+    budget too; 8 K tiles at D = 7 here) did not, and the K call lost its gain."""
     pc, shared = dispatch._oz_pass_chunk, dispatch._oz_pass_shared
-    assert dispatch._OZ_PASS_BYTES == dispatch._OZ_CHUNK_BYTES + dispatch._OZ_KEEP_BYTES
+    # the pass-chunk budget is pinned: the device timing was measured at it
+    assert dispatch._OZ_PASS_BYTES == dispatch._OZ_CHUNK_BYTES == 24 * 1024
     # K a20: TM 2, W 490: 1492 B per K tile per slice pair
-    assert [pc(D, 2, 490, False, False) for D in (7, 5, 3, 1)] == [8, 8, 16, 32]
-    assert 8 * 8 * (512 + 980) <= dispatch._OZ_PASS_BYTES < 16 * 8 * (512 + 980)
+    assert [pc(D, 2, 490, False, False) for D in (7, 5, 3, 1)] == [2, 2, 4, 8]
+    assert 2 * 8 * (512 + 980) <= dispatch._OZ_PASS_BYTES < 4 * 8 * (512 + 980)
     # K a40: TM 2, W 970 (512 + 458)
-    assert [pc(D, 2, 970, False, False) for D in (7, 5, 3, 1)] == [4, 8, 8, 16]
+    assert [pc(D, 2, 970, False, False) for D in (7, 5, 3, 1)] == [1, 1, 2, 4]
     # with slices kept, the streamed share stays within _OZ_CHUNK_BYTES
     assert pc(4, 1, 1024, True, False) == 2 and pc(4, 1, 1024, True, True) == 32
     # one open PSUM group per diagonal: 2 TM NS banks of 8
     assert shared(2, 1, "hwdge") and shared(2, 2, "auto") and shared(1, 2, "hwdge")
     assert shared(4, 1, "hwdge") and not shared(4, 2, "hwdge")
     assert not shared(1, 1, "tile")  # the 0.19.1 loads share nothing
-    # per program at K a20: 694 DMAs per queue (756 in 0.20.0), 40 slice reads (72)
+    # per program at K a20: 2726 DMAs per queue (756 in 0.20.0; smaller chunks
+    # of the same bytes), 40 slice reads (72). The window-13 profile counted
+    # 2 x 2726 slice DMAs per engine at LNC=2.
     per_queue = sum(
         -(-330 // pc(p[0], 2, 490, False, False)) * (p[0] + 1) for p in ozaki.diag_passes(8)
     )
-    assert per_queue == 694 and 36 * -(-330 // 16) == 756
+    assert per_queue == 2726 and 36 * -(-330 // 16) == 756

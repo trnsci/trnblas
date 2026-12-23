@@ -43,17 +43,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     stays at 1.5e-16 against 1.9e-16 (200 × 9000 × 200).
   - **Loads**, per LNC=2 program of the alkane20 K call, counted from the
     kernel:
-    - slice DMAs go from 756 to 694 per queue (A on Sync, B on Scalar);
-    - bytes go from 2.27 to 1.26 GB;
+    - slice bytes go from 2.27 to 1.26 GB;
+    - slice DMAs go from 756 to 2726 per queue (A on Sync, B on Scalar),
+      because the chunks are smaller (below);
     - matmuls are unchanged at 23,760.
-    - At alkane40 (K = 21252, N = 970): 1512 → 1136 DMAs per queue and
-      3.77 → 2.10 GB.
+    - At alkane40 (K = 21252, N = 970): 3.77 → 2.10 GB, in 1512 → 5516
+      DMAs per queue.
   - **SBUF and PSUM.**
-    - With nothing kept in SBUF (`_oz_keep`, as at these shapes), a pass
-      chunk may use the 96 KiB keep budget as well
-      (`dispatch._OZ_PASS_BYTES`, 120 KiB). That gives 8 K tiles at
-      d = 7 for the alkane20 tile (93.3 KiB). With slices kept, chunks
-      stay within 24 KiB.
+    - A pass chunk of A_0..A_d and B_0..B_d takes 24 KiB per partition
+      (`dispatch._OZ_PASS_BYTES = _OZ_CHUNK_BYTES`), the per-pair budget:
+      2 / 2 / 4 / 8 K tiles at d = 7 / 5 / 3 / 1 for the alkane20 tile
+      (23.3 KiB at d = 7).
+    - **Why 24 KiB.** Chunks of 24 KiB double-buffer, so the loads run
+      under the matmuls. Larger chunks did not. The first version let a
+      pass chunk take the unused 96 KiB keep budget too (120 KiB; 8 K tiles
+      and 93.3 KiB at d = 7). On Trn2 (window 13) the compiler did not
+      double-buffer those chunks: each chunk's loads waited for the previous
+      chunk's matmuls. The K call read 44 % fewer bytes and was not faster:
+      7.26 against 7.24 ms at alkane20, and 13.64 against 12.64 ms at
+      alkane40. 48 and 12 KiB were slower than 24 KiB.
     - The second (hi, lo) pair takes 8 · TM · W bytes per partition
       (7.7 KiB at TM 2, W 490).
     - A shared pass holds one open PSUM group per diagonal
@@ -65,11 +73,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`reference_from_digits`, `reference_gemm`, with a `diag_pass`
     argument). Each value has its own traced kernels and native ops, so
     the trace cache cannot mix them up: `ozaki_gemm[_auto|_tile]` for 2,
-    `ozaki_gemm[_auto|_tile]_dp1` for 1. The default stays 2 unless
-    device timing in the next hardware window says otherwise.
-  - **Device acceptance** is pending (alkane20 / alkane40 K, profiled and
-    not, bitwise at LNC=1 and LNC=2): `tests/test_ozaki_neuron.py`
-    (`test_diag_pass_*`) and `scripts/probe_ozaki_diag_pass.py`.
+    `ozaki_gemm[_auto|_tile]_dp1` for 1.
+  - **Device result** (Trn2, SDK 2.34, window 13, whole chip; #193).
+    - The bits equal each setting's reference at LNC=1 and LNC=2, and
+      `=1` gives 0.20.0's bits at the DF-SCF shapes.
+    - K kernel (neuron-bench, LNC=2) at 24 KiB pass chunks: alkane20
+      5.05 against 7.24 ms (−30 %), alkane40 10.79 against 12.64 ms (−15 %).
+    - `gemm_fp64` K call end to end: −8 % at alkane20 and −5 % at alkane40.
+      The Y calls (KT < 32) are unchanged.
+    - Checks: `tests/test_ozaki_neuron.py` (`test_diag_pass_*`) and
+      `scripts/probe_ozaki_diag_pass.py`.
 
 ## [0.20.0] — 2026-12-20
 

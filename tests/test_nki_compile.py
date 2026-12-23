@@ -177,7 +177,7 @@ _KERNELS = {
     # KT 33 / 66 / 71 entries above trace it. Its 0.20.0-schedule twins
     # (TRNBLAS_OZAKI_DIAG_PASS=1) on the KT = 33 shape; the DF-SCF K launch
     # structure at KT = 66 (one TM 2, 490-wide tile per LNC=2 program, pass
-    # chunks 8 / 8 / 16 / 32 and short last chunks); an odd slice count (the
+    # chunks 2 / 2 / 4 / 8 and short last chunks); an odd slice count (the
     # lone (0,) pass) with TM 2 + TM 1 blocks and two sub-tiles.
     **{
         f"ozaki_gemm{v}_dp1": (
@@ -490,7 +490,7 @@ def test_ozaki_gemm_k_a20_trace(dp, monkeypatch):
     0.20.0; `_ozaki_gemm_kernel`: the pass schedule). Counted per program:
     23,760 matmuls either way; evicted groups 396 / 394, and with TM 2 and one
     N sub-tile 2 TwoSums per group plus 2 x 8 merging the passes' second
-    accumulators; slice DMAs per queue (a's on Sync, b's on Scalar) 756 / 694,
+    accumulators; slice DMAs per queue (a's on Sync, b's on Scalar) 756 / 2726,
     72 / 40 slice reads of all K. Tracing it takes ~10 s under either
     schedule (CI, NKI 0.8: 10.5 / 10.3 s to MLIR)."""
     from collections import Counter
@@ -536,7 +536,7 @@ def test_ozaki_gemm_k_a20_trace(dp, monkeypatch):
     dmas = sorted(v for key, v in counts.items() if key[0] == "dma")
     tiles = sorted(v for key, v in counts.items() if key[0] == "tiles")
     n_prog = 2
-    per_queue, evictions = {1: (756, 396), 2: (694, 394)}[dp]
+    per_queue, evictions = {1: (756, 396), 2: (2726, 394)}[dp]
     assert dmas == [n_prog * per_queue] * 2
     assert tiles == [n_prog * 330 * {1: 36, 2: 20}[dp]] * 2  # K tiles per slice read
     assert counts["evict"] == n_prog * evictions == n_prog * ozaki.n_groups(8, 330, dp)
